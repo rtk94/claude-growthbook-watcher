@@ -6,10 +6,22 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cgw ingest`: reads Claude Code session transcripts incrementally into per-request facts
+  (tokens, tool calls, compactions, API errors, retries, refusals). Stores ids, counts and names
+  only, never text, and never writes to the transcripts.
+- `cgw sessions`: per-session metrics with the flag state each session started under.
+- Collector runs with a 60 s heartbeat, so the database knows when the watcher was running and a
+  flag state is only claimed for moments it was observed.
+- Database schema version 3. Older databases upgrade automatically on first open by this version.
+  An older `cgw` refuses a newer database, so upgrade an installed service before running the new
+  version against its database.
+
 ### In progress
 
-- Phase 2: per-session metrics from transcripts (`cgw ingest`, `cgw sessions`), joined to the
-  flag state in effect. See [#1](https://github.com/rtk94/claude-growthbook-watcher/issues/1).
+- Phase 2 stage C: ingest on a timer, request settings, `cgw backup`. See
+  [#1](https://github.com/rtk94/claude-growthbook-watcher/issues/1).
 
 ## [0.1.0] - 2026-12-10
 

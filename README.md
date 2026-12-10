@@ -172,7 +172,8 @@ Found a way `cgw` could write to or leak from those files? Please report it priv
 
 ## Project status
 
-**Version 0.1.0. Phase 1 is complete and in daily use. Phase 2 is in progress.**
+**Version 0.1.0. Phase 1 is complete and in daily use. Phase 2 is two-thirds done: ingest, the
+flag join and `cgw sessions` work; scheduling, request settings and backup are next.**
 
 | Phase | What | Status |
 |---|---|---|
@@ -193,8 +194,8 @@ Known limitations:
 
 - [x] `cgw ingest`: incremental transcript ingest into per-request facts (tokens, tool calls,
   compactions, API errors, retries), with no text stored
-- [ ] Flag join: link every request to the flag state in effect, with collector coverage tracking
-- [ ] `cgw sessions`: per-session metrics report
+- [x] Flag join: link every request to the flag state in effect, with collector coverage tracking
+- [x] `cgw sessions`: per-session metrics report
 - [ ] Ingest on a timer, request settings (betas, limits, thinking mode), `cgw backup`
 
 **Phase 3: inference** ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2))
