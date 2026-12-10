@@ -7,7 +7,7 @@ Only diffs are stored, never a snapshot per write: Claude Code rewrites its 300 
 import json
 import os
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -378,10 +378,12 @@ class Store:
         attribution: str = "unknown",
         detail: str | None = None,
         markers: dict[str, str] | None = None,
+        overrides: Mapping[str, tuple[str, str | None]] | None = None,
     ) -> int:
         """Write ``changes`` as events and replace ``source``'s state, in one transaction.
 
         Pass ``changes=[]`` to record a baseline without emitting events (first run for a source).
+        ``overrides`` maps a key to its own ``(attribution, detail)`` when one pass mixes causes.
         Returns the number of events written.
         """
         with write(self._conn) as conn:
@@ -395,6 +397,7 @@ class Store:
                 fetched_at=fetched_at,
                 attribution=attribution,
                 detail=detail,
+                overrides=overrides or {},
             )
             self._replace_state(cursor, source, new_state, ts)
             if markers:
@@ -740,6 +743,7 @@ class Store:
         fetched_at: str | None,
         attribution: str,
         detail: str | None,
+        overrides: Mapping[str, tuple[str, str | None]],
     ) -> None:
         cursor.executemany(
             "INSERT INTO events (ts, source, key, old_json, new_json, cc_version, fetched_at,"
@@ -753,8 +757,7 @@ class Store:
                     _encode(change.new),
                     cc_version,
                     fetched_at,
-                    attribution,
-                    detail,
+                    *overrides.get(change.key, (attribution, detail)),
                 )
                 for change in changes
             ],

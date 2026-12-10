@@ -59,7 +59,8 @@ change?" has an answer with a timestamp and a likely cause.
 
   | Attribution | Meaning |
   |---|---|
-  | `server` | The flag cache was refetched; records the Claude Code version that fetched it |
+  | `server` | The flag cache was refetched with new flags |
+  | `client_switch` | The flag cache was refetched, but by a different Claude Code client: the change undoes a fetch from the last 6 hours. The CLI and Claude Desktop share the cache and get different flags ([ADR 0004](docs/adr/0004-client-switch-attribution.md)) |
   | `command` | A `/model` or `/effort` command in a session transcript within 15 s of the write |
   | `startup_gap` | The change happened while `cgw` wasn't running |
   | `unknown` | None of the above |

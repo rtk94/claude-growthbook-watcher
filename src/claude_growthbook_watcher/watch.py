@@ -13,12 +13,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .attribute import (
+    REVERSAL_WINDOW,
     Attribution,
     attribute_flag_change,
     attribute_settings_change,
     audit_available,
+    find_reversal,
 )
-from .diff import diff_states
+from .clients import ClientScan, describe_clients, running_clients
+from .diff import Change, diff_states
 from .extract import FLAGS, MalformedSource
 from .sources import Source, SourceUnavailable, read_json, resolve_sources
 from .store import Store
@@ -50,15 +53,23 @@ _REWATCH_INTERVAL = 5.0
 #: How many times one burst may be retried after an unreadable source, before giving up and
 #: waiting for the next write. Without a cap, a permanently missing file is a busy loop.
 MAX_SKIP_RETRIES = 3
+STARTUP_NOTE = "startup: first seen when the collector started"
 
 
 class Collector:
     """One pass over the sources: read, extract, diff against stored state, write events."""
 
-    def __init__(self, store: Store, sources: list[Source], home: Path | None = None) -> None:
+    def __init__(
+        self,
+        store: Store,
+        sources: list[Source],
+        home: Path | None = None,
+        clients: Callable[[], ClientScan] | None = None,
+    ) -> None:
         self.store = store
         self.sources = sources
         self.home = Path.home() if home is None else home
+        self._clients = clients
         self._fetched_ms: dict[str, int | None] = {}
         #: Incremented once per pass, so tests (and the journal) can tell a pass that found
         #: nothing from a pass that never ran.
@@ -147,6 +158,9 @@ class Collector:
             return 0
 
         attribution = self._attribute(source, now, fetched_ms, startup=startup)
+        detail, overrides = attribution.detail, {}
+        if source.name == FLAGS:
+            detail, overrides = self._flag_details(attribution, changes, now, startup=startup)
         self.store.commit(
             source.name,
             new_state,
@@ -155,12 +169,44 @@ class Collector:
             cc_version=claude_code_version(home=self.home, flags_doc=doc),
             fetched_at=_iso_from_ms(fetched_ms),
             attribution=attribution.kind,
-            detail=attribution.detail,
+            detail=detail,
             markers=self._markers(source, now, fetched_ms),
+            overrides=overrides,
         )
         self._fetched_ms[source.name] = fetched_ms
-        log.info("%s: %d change(s), attributed to %s", source.name, len(changes), attribution.kind)
+        if overrides:
+            log.info(
+                "%s: %d change(s), %d attributed to client_switch, the rest to %s",
+                source.name,
+                len(changes),
+                len(overrides),
+                attribution.kind,
+            )
+        else:
+            log.info(
+                "%s: %d change(s), attributed to %s", source.name, len(changes), attribution.kind
+            )
         return len(changes)
+
+    def _flag_details(
+        self, attribution: Attribution, changes: list[Change], now: datetime, *, startup: bool
+    ) -> tuple[str, dict[str, tuple[str, str | None]]]:
+        """The running clients for every flag event, and ``client_switch`` for the changes that
+        undo a recent pass (ADR 0004). Only a ``server`` pass is checked: a reversal explains a new
+        fetch, so a change without one stays as it was attributed."""
+        # Looked up at call time, so a test can replace the module's scanner.
+        scan = self._clients() if self._clients is not None else running_clients()
+        clients = describe_clients(scan)
+        detail = f"{attribution.detail}; {clients}" if attribution.detail else clients
+        if attribution.kind != "server":
+            return detail, {}
+        earlier = self.store.query_events(source=FLAGS, since=(now - REVERSAL_WINDOW).isoformat())
+        reversal = find_reversal(changes, earlier, now)
+        if reversal is None:
+            return detail, {}
+        note = f" ({STARTUP_NOTE})" if startup else ""
+        switch = ("client_switch", f"{reversal.detail}{note}; {clients}")
+        return detail, dict.fromkeys(reversal.keys, switch)
 
     def _seen(self, source: Source) -> bool:
         return self.store.get_marker(f"seen.{source.name}") is not None
@@ -212,7 +258,7 @@ class Collector:
             return result
         # Found during the startup pass, so it happened while the service was not running. Keep a
         # real attribution when there is one; otherwise say plainly that time is unaccounted for.
-        note = "startup: first seen when the collector started"
+        note = STARTUP_NOTE
         if result.kind == "unknown":
             return Attribution(
                 kind="startup_gap", detail=f"{note}; {result.detail or 'no cause found'}"

@@ -1,7 +1,9 @@
 """Attribution: the most likely cause of a change.
 
 Flags are easy: Claude Code stamps `cachedGrowthBookFeaturesAt` when it fetches, so a change that
-arrives with a newer fetch time came from the server.
+arrives with a newer fetch time came from the server. Unless it undoes an earlier fetch: every
+Claude Code client shares the cache and the server gives each client different flags, so a change
+that reverses a recent pass is most likely another client fetching (`client_switch`, ADR 0004).
 
 Settings are harder, because the writer can be Rich, the Desktop app, a `/model` or `/effort`
 command, or a migration, and nothing records which. Order of preference:
@@ -14,12 +16,24 @@ command, or a migration, and nothing records which. Order of preference:
 import json
 import re
 import shutil
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any, Protocol
+
+from .diff import Change, values_equal
 
 #: How far from a settings write to look for a command that explains it.
 DEFAULT_WINDOW = timedelta(seconds=15)
+
+#: How far back a flag pass can be undone and still count as another client's fetch. Clients
+#: refetch about hourly: the longest gap inside a real flip series was 62 minutes, and a client
+#: that came back after 4 hours was still caught.
+REVERSAL_WINDOW = timedelta(hours=6)
+#: A reversal must cover at least this many changes, and at least half of the pass, so a single
+#: flag the server rolls back is not mistaken for a client switch.
+MIN_REVERSED = 5
 
 _COMMANDS = ("/model", "/effort")
 _COMMAND_RE = re.compile(r"<command-name>(/[a-z-]+)</command-name>")
@@ -50,6 +64,69 @@ def attribute_flag_change(old_fetched_ms: int | None, new_fetched_ms: int | None
     if old_fetched_ms is None or new_fetched_ms > old_fetched_ms:
         return Attribution(kind="server", detail=f"fetch time advanced to {new_fetched_ms}")
     return Attribution(kind="unknown", detail="flag cache changed without a new fetch time")
+
+
+class PriorChange(Protocol):
+    """An earlier flag event, as stored: :class:`store.Event` satisfies this."""
+
+    id: int
+    ts: str
+    key: str
+    old: Any
+    new: Any
+
+
+@dataclass(frozen=True)
+class Reversal:
+    """The earlier pass a flag pass undoes, and which of its changes undo it."""
+
+    ts: str
+    first_id: int
+    keys: frozenset[str]
+    total: int
+
+    @property
+    def detail(self) -> str:
+        return (
+            f"reverses {len(self.keys)} of {self.total} changes from the pass at {self.ts}"
+            f" (#{self.first_id})"
+        )
+
+
+def find_reversal(
+    changes: Sequence[Change],
+    earlier: Iterable[PriorChange],
+    now: datetime,
+    window: timedelta = REVERSAL_WINDOW,
+) -> Reversal | None:
+    """The recent flag pass that ``changes`` most undoes, if it undoes enough of it.
+
+    A change undoes an earlier change to the same key when its old value is the earlier new value
+    and its new value is the earlier old value, compared like the diff compares (absence included,
+    lists as multisets). The earlier pass with the most such changes wins, the newest on a tie.
+    """
+    cutoff = now - window
+    passes: dict[str, dict[str, PriorChange]] = defaultdict(dict)
+    for event in earlier:
+        if datetime.fromisoformat(event.ts) >= cutoff:
+            passes[event.ts][event.key] = event
+    best: Reversal | None = None
+    for ts, by_key in passes.items():
+        undone = frozenset(
+            change.key
+            for change in changes
+            if (prior := by_key.get(change.key)) is not None
+            and values_equal(change.old, prior.new)
+            and values_equal(change.new, prior.old)
+        )
+        candidate = Reversal(
+            ts=ts, first_id=min(e.id for e in by_key.values()), keys=undone, total=len(changes)
+        )
+        if best is None or (len(undone), ts) > (len(best.keys), best.ts):
+            best = candidate
+    if best is None or len(best.keys) < MIN_REVERSED or 2 * len(best.keys) < len(changes):
+        return None
+    return best
 
 
 def audit_available(which: Callable[[str], str | None] = shutil.which) -> bool:

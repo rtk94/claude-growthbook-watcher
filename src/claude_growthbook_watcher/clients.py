@@ -1,0 +1,127 @@
+"""Which Claude Code clients are running, without spawning anything (ADR 0004).
+
+Every client on the machine shares the flag cache in ``~/.claude.json``, and the server gives
+different clients different flags, so knowing which ones were running explains a flag write
+better than the installed version alone. Each client runs its own binary, and the path says which
+client and which version: one ``readlink`` of ``/proc/<pid>/exe`` per process.
+
+Inside the service's sandbox (``PrivateTmp``, ``ReadOnlyPaths``) that readlink fails with EACCES
+for every process, so the scan falls back to the first word of ``/proc/<pid>/cmdline``, which stays
+readable. Desktop starts its binary by full path, so its version survives; the CLI starts as plain
+``claude``, so its version does not.
+"""
+
+import os
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_VERSION = r"(\d+\.\d+\.\d+)"
+_PATTERNS = (
+    ("cli", re.compile(rf"/claude/versions/{_VERSION}$")),
+    ("desktop", re.compile(rf"/Claude/claude-code/{_VERSION}/[^/]+/claude$")),
+    (
+        "vscode",
+        re.compile(rf"/anthropic\.claude-code-{_VERSION}-[^/]+/resources/native-binary/claude$"),
+    ),
+)
+#: Linux appends this to the link target when the binary was removed while running, which is what
+#: an update does to a client that stays open.
+_DELETED = " (deleted)"
+
+
+#: How the CLI is started: by name, from ``$PATH``.
+_CLI_ARGV0 = "claude"
+
+
+@dataclass(frozen=True)
+class Client:
+    kind: str
+    version: str | None
+
+    def __lt__(self, other: "Client") -> bool:
+        # An unknown version sorts first instead of failing to compare with a known one.
+        return (self.kind, self.version or "") < (other.kind, other.version or "")
+
+
+@dataclass(frozen=True)
+class ClientScan:
+    """What one look at /proc found. ``unreadable`` counts processes that could not be read at all,
+    so "none running" is only said when it is known."""
+
+    clients: list[Client] = field(default_factory=list)
+    unreadable: int = 0
+    error: str | None = None
+
+
+def classify_exe(path: str) -> Client | None:
+    """The client a binary path belongs to, or ``None`` if it is not a Claude Code binary."""
+    path = path.removesuffix(_DELETED)
+    for kind, pattern in _PATTERNS:
+        match = pattern.search(path)
+        if match:
+            return Client(kind, match.group(1))
+    return None
+
+
+def classify_argv0(argv0: str) -> Client | None:
+    """The client a command line's first word belongs to, when the binary path is not readable."""
+    if argv0.startswith("/") and (client := classify_exe(argv0)) is not None:
+        return client
+    # Plain `claude` from $PATH, or the launcher by full path from a script.
+    if argv0.rsplit("/", 1)[-1] == _CLI_ARGV0:
+        return Client("cli", None)
+    return None
+
+
+def running_clients(proc: Path = Path("/proc"), uid: int | None = None) -> ClientScan:
+    """Every Claude Code process of this user, one entry per process.
+
+    Another user's ``exe`` is unreadable but their ``cmdline`` usually is not, so the fallback
+    checks the owner first.
+    """
+    uid = os.getuid() if uid is None else uid
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return ClientScan(error="no /proc")
+    found: list[Client] = []
+    unreadable = 0
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            client = classify_exe(str((entry / "exe").readlink()))
+        except OSError:  # EACCES in the sandbox or for another user; ENOENT for kernel threads
+            try:
+                if entry.stat().st_uid != uid:
+                    continue
+                argv0 = (entry / "cmdline").read_bytes().split(b"\0", 1)[0]
+            except FileNotFoundError:  # exited since the listing
+                continue
+            except OSError:
+                unreadable += 1
+                continue
+            client = classify_argv0(argv0.decode(errors="replace"))
+        if client is not None:
+            found.append(client)
+    return ClientScan(found, unreadable)
+
+
+def describe_clients(scan: ClientScan) -> str:
+    """``clients: cli 2.1.341 x2, desktop 2.1.341``, sorted, for an event's detail."""
+    if scan.error:
+        return f"clients: unknown ({scan.error})"
+    note = ""
+    if scan.unreadable:
+        noun = "process" if scan.unreadable == 1 else "processes"
+        note = f"{scan.unreadable} {noun} unreadable"
+    counts = Counter(scan.clients)
+    if not counts:
+        return f"clients: unknown ({note})" if note else "clients: none running"
+    parts = []
+    for client in sorted(counts):
+        text = f"{client.kind} {client.version or '?'}"
+        parts.append(f"{text} x{counts[client]}" if counts[client] > 1 else text)
+    return "clients: " + ", ".join(parts) + (f" ({note})" if note else "")
