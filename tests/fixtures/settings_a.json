@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "env": {"BASH_MAX_OUTPUT_LENGTH": "12000", "MAX_THINKING_TOKENS": "8000"},
+  "model": "claude-opus-4-8",
+  "switchModelsOnFlag": false,
+  "autoCompactWindow": 250000,
+  "outputStyle": "Concise",
+  "modelSettings": {
+    "claude-opus-5": {"effortLevel": "high", "autoCompactWindow": "auto"},
+    "claude-fable-5-2": {"effortLevel": "medium", "autoCompactWindow": "auto"}
+  },
+  "permissions": {"allow": ["Read"]}
+}

@@ -1,0 +1,40 @@
+{
+  "numStartups": 1240,
+  "userID": "fixture-user",
+  "cachedGrowthBookFeaturesAt": 1796876718321,
+  "cachedFeatureFlagsAt": 1796876718321,
+  "cachedGrowthBookFeatures": {
+    "tengu_velvet_hammer_opus_5": false,
+    "tengu_gone": true,
+    "tengu_1p_event_batch_config": {"scheduledDelayMillis": 30000, "maxQueueSize": 8192},
+    "tengu_velvet_ibis": {},
+    "tengu_null_flag": null,
+    "tengu_false": false,
+    "tengu_velvet_moth": 0.05,
+    "tengu_velvet_marble": 64,
+    "tengu_harbor_owl": "off",
+    "tengu_hazy_hopper": ["team", "enterprise"],
+    "tengu_woven_ladder": ["agent", "http"],
+    "tengu_vellum_ash": [],
+    "tengu_harbor_ledger": [{"marketplace": "official", "plugin": "discord"}, {"marketplace": "official", "plugin": "telegram"}]
+  },
+  "cachedFeatureFlags": {
+    "tengu_velvet_hammer_opus_5": false,
+    "tengu_gone": true,
+    "tengu_1p_event_batch_config": {"scheduledDelayMillis": 30000, "maxQueueSize": 8192},
+    "tengu_velvet_ibis": {},
+    "tengu_null_flag": null,
+    "tengu_false": false,
+    "tengu_velvet_moth": 0.05,
+    "tengu_velvet_marble": 64,
+    "tengu_harbor_owl": "off",
+    "tengu_hazy_hopper": ["team", "enterprise"],
+    "tengu_woven_ladder": ["agent", "http"],
+    "tengu_vellum_ash": [],
+    "tengu_harbor_ledger": [{"marketplace": "official", "plugin": "discord"}, {"marketplace": "official", "plugin": "telegram"}]
+  },
+  "cachedExperimentData": {
+    "tengu_amber_prism": {"experimentId": "tengu_amber_prism", "variationId": 1, "value": true}
+  },
+  "unpinOpus48LaunchEffort": true
+}

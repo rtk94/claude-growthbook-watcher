@@ -1,0 +1,191 @@
+"""`cgw` entry point."""
+
+import argparse
+import logging
+import shutil
+import sqlite3
+import sys
+from pathlib import Path
+
+from .diff import MISSING
+from .report import parse_since, render
+from .sources import resolve_sources
+from .store import Event, Store, default_db_path
+from .unit import UnitExists, install_unit
+from .watch import DEFAULT_DEBOUNCE, Collector, watch_loop
+
+
+def _add_common(parser: argparse.ArgumentParser, *, suppress: bool) -> None:
+    """Common options, accepted before *or* after the subcommand.
+
+    The subcommand's copies default to SUPPRESS: with an ordinary default, argparse applies it
+    after parsing the top level and silently overwrites `cgw --db X watch` with None.
+    """
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress else False,
+        help="log every pass",
+    )
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=argparse.SUPPRESS if suppress else None,
+        help="database path (default $CGW_DB)",
+    )
+
+
+def _counting_number(text: str) -> int:
+    """A non-negative int. SQLite reads a negative LIMIT as "unlimited", the opposite of intent."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must not be negative, got {value}")
+    return value
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cgw",
+        description="Watch Claude Code's feature flags and model/effort settings.",
+    )
+    _add_common(parser, suppress=False)
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    watch = subcommands.add_parser("watch", help="collect changes as they happen")
+    _add_common(watch, suppress=True)
+    watch.add_argument("--once", action="store_true", help="one pass, then exit")
+    watch.add_argument(
+        "--debounce",
+        type=float,
+        default=DEFAULT_DEBOUNCE,
+        metavar="SECONDS",
+        help=f"quiet period before a pass (default {DEFAULT_DEBOUNCE})",
+    )
+
+    report = subcommands.add_parser("report", help="show the change timeline")
+    _add_common(report, suppress=True)
+    report.add_argument("--key", metavar="GLOB", help="only keys matching this glob")
+    report.add_argument("--source", choices=("flags", "settings"), help="only this source")
+    report.add_argument(
+        "--since", metavar="WHEN", help="only changes since 30m, 24h, 7d, 2026-12-09, ..."
+    )
+    report.add_argument(
+        "--limit", type=_counting_number, metavar="N", help="at most N changes, the newest"
+    )
+
+    unit = subcommands.add_parser("install-unit", help="write the systemd user unit")
+    _add_common(unit, suppress=True)
+    unit.add_argument("--force", action="store_true", help="replace an edited unit file")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+    db_path = args.db or default_db_path()
+    if args.command == "install-unit":
+        # The effective path, not args.db: with $CGW_DB set, a unit without --db would make the
+        # service write one database while `cgw report` read another, forever showing nothing.
+        return _install_unit(db_path=db_path, force=args.force)
+    if args.command == "report":
+        return _report(db_path, args)
+    with Store(db_path) as store:
+        collector = Collector(store=store, sources=resolve_sources())
+        if args.once:
+            _collect_once(collector, store)
+            return 0
+        print(f"watching for changes; recording to {db_path}", flush=True)
+        watch_loop(collector, debounce=args.debounce)
+    return 0
+
+
+def _report(db_path: Path, args: argparse.Namespace) -> int:
+    try:
+        since = parse_since(args.since) if args.since else None
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if not db_path.exists():
+        print(
+            f"no database at {db_path}; run `cgw watch --once` first to record a baseline",
+            file=sys.stderr,
+        )
+        return 1
+    try:
+        # Read-only, so a report can never block or be blocked by the running service, and
+        # never brings a database into being just by looking for one.
+        store = Store(db_path, read_only=True)
+    except (sqlite3.DatabaseError, RuntimeError, OSError) as exc:
+        # Not just OperationalError: a file that is not a database raises DatabaseError, and a
+        # newer schema raises RuntimeError. Either way the reader wants a sentence, not a stack.
+        print(f"cannot read {db_path}: {exc}", file=sys.stderr)
+        return 1
+    with store:
+        try:
+            events = store.query_events(
+                source=args.source, key_glob=args.key, since=since, limit=args.limit
+            )
+        except sqlite3.DatabaseError as exc:
+            print(f"cannot read the event log in {db_path}: {exc}", file=sys.stderr)
+            return 1
+    for line in render(events, verbose=args.verbose):
+        print(line)
+    return 0
+
+
+def _install_unit(*, db_path: Path | None, force: bool) -> int:
+    exec_path = shutil.which("cgw") or Path(sys.executable).with_name("cgw")
+    try:
+        written = install_unit(exec_path=exec_path, db_path=db_path, force=force)
+    except UnitExists as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"wrote {written}")
+    print("enable it with:")
+    print("    systemctl --user daemon-reload")
+    print("    systemctl --user enable --now cgw")
+    return 0
+
+
+def _collect_once(collector: Collector, store: Store) -> None:
+    fresh = [
+        source.name
+        for source in collector.sources
+        if store.get_marker(f"seen.{source.name}") is None
+    ]
+    last_id = store.latest_event_id()
+    collector.collect_all(startup=True)
+    # Only sources that really got recorded: an unreadable one is skipped, and claiming a
+    # "baseline of 0 keys" for it would be a lie.
+    recorded = [name for name in fresh if store.get_marker(f"seen.{name}") is not None]
+    for name in sorted(recorded):
+        print(f"baseline recorded for {name}: {len(store.load_state(name))} keys")
+    # By id, not "the N newest": the installed service may be writing to the same database.
+    written = store.query_events(after_id=last_id)
+    if not written:
+        if not recorded:
+            print("no changes")
+        return
+    for event in reversed(written):
+        print(f"{event.ts}  {event.source}  {event.key}: {_show(event.old)} -> {_show(event.new)}")
+        print(f"    {_attribution(event)}")
+
+
+def _attribution(event: Event) -> str:
+    line = f"attribution: {event.attribution}"
+    if event.detail:
+        line += f" ({event.detail})"
+    if event.cc_version:
+        line += f" [claude {event.cc_version}]"
+    return line
+
+
+def _show(value: object) -> str:
+    return "absent" if value is MISSING else repr(value)

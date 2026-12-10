@@ -2,8 +2,12 @@
 
 ## Phases
 
-1. **Collector** (next): `cgw watch` + SQLite event log + `cgw report` timeline, systemd user
-   unit, auditd attribution when the rule exists. Also: add `model` to claude-config's flag-watch hook.
+1. **Collector** (done, running as a service): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
+   user unit, auditd attribution when the rule exists. Also: add `model` to claude-config's
+   flag-watch hook.
+   - Stage A (done): `extract`, `diff`, `store`.
+   - Stage B (done): `sources`, `version`, `attribute`, `transcripts`, `watch`, `cli`.
+   - Stage C (done): `report`, `unit`, service enabled and verified live.
 2. **Behavior data**: per-session metrics from `~/.claude/projects/**/*.jsonl` (model, effort,
    tokens, tool calls, turns, compactions, errors), joined to the flag state at session start.
 3. **Inference**: flip clustering, before/after comparisons with sample sizes, flag-string diffs
@@ -12,3 +16,80 @@
 ## Log
 
 - 2026-12-09: scaffolded (template, uv package, ADR 0001). Origin: claude-config PR #1 flag-watch hook.
+- 2026-12-09: stage A — `extract`/`diff`/`store` with 67 fixture tests. Reading the live sources
+  corrected four assumptions (ADR 0002): `cachedFeatureFlags` duplicates `cachedGrowthBookFeatures`,
+  the fetch time is epoch milliseconds, 124 of 1,750 flags are objects or arrays, and
+  `settings.json` has no top-level `effortLevel` but does have `switchModelsOnFlag`. Verified
+  read-only against the real 299 KB `~/.claude.json`: 2,095 tracked keys, 4 ms, exact round-trip.
+- 2026-12-09: stage A review (reviewer agent) found two real bugs — `meta.mirror_diverged` used a
+  plain `!=` and so missed the `1`/`true` divergence it exists to catch, and the transaction test
+  injected its failure before any write, so it passed against a commit with no transaction at all.
+  Both fixed, both now covered by tests proven to fail against the old behaviour. Also fixed from
+  that review: NaN compared on its JSON form, dotted key names escaped, malformed sources raise
+  instead of wiping state, connections vendored from the Organon, state rows written only where
+  they differ (a no-op commit of 2,095 keys now rewrites 0 rows in 4 ms). 96 tests.
+- 2026-12-10: stage B — collector loop, CLI, attribution. Both ADR 0001 unknowns resolved from the
+  real system: the Claude Code version is the basename of `~/.local/bin/claude`'s symlink target
+  (2.1.341, no process spawn), and auditd is absent (`ausearch` not installed, service inactive),
+  so transcript matching is the live path and audit is detection-only. Found and fixed a real
+  debounce bug: non-matching inotify events (the temp file of Claude Code's own atomic write) fell
+  through and fired a pass mid-burst — three passes per burst instead of one, and in production the
+  flags watch directory is `$HOME`, which churns constantly. Verified on a copy of the real 300 KB
+  `~/.claude.json`: a bool flip, a nested change, `{}` → populated and a list membership addition
+  all recorded in one pass as `server` with cc=2.1.341, while a list reorder and an untracked
+  `numStartups` bump in the same write produced nothing. 168 tests.
+- 2026-12-10: stage B review (reviewer agent) found six bugs, all fixed: `cgw watch` never ran a
+  startup pass, so `startup_gap` was dead code in the service and a change made while it was down
+  was dated as if it had just happened; the fetch-time cache was empty at every process start, so
+  the first flag change after a restart was always labelled a server push (now a `fetched_ms`
+  marker in the store); `if not stored` conflated "never seen" with "no tracked keys", swallowing
+  the first change on a fresh machine (now a `seen` marker); a pass that skipped an unreadable
+  source dropped the burst, which for settings could stay stale indefinitely (now re-armed, with a
+  cap); a source directory missing at startup was skipped silently and never retried; and `cgw
+  --db X watch` silently wrote to the default database, because argparse re-applies subparser
+  defaults. Also: the transcript tail now expands backwards until it covers the match window,
+  after the review measured real `/model` entries buried deeper than 64 KB.
+  The review also showed two of my tests passed under mutation. Both rewritten and mutation-checked
+  — one had been defeated by the kernel coalescing identical inotify events, the other by the churn
+  ending before the loop stopped. Re-verified on a copy of the real file: a down-time change is
+  caught by the startup pass as `startup_gap` with no false server claim, and a genuine push while
+  running is `server`. 180 tests, stable over three runs.
+- 2026-12-10: stage C — `cgw report` (timeline by local day, `--key`/`--source`/`--since`/`--limit`,
+  `-v` detail, read-only connection) and `cgw install-unit`. The unit sets `ReadOnlyPaths` for
+  `~/.claude.json`, `~/.claude` and `<dotfiles repo>` (where the settings symlink
+  really points), checked with `systemd-analyze verify --user`: clean. install-unit deliberately
+  does not enable or start the service, and refuses to overwrite an edited unit without `--force`.
+  Verified `cgw report` against really-recorded events: the `startup_gap` and `server` changes from
+  the stage B run render correctly, and a missing database is a clear message, not a traceback,
+  and is not created. 230 tests. **Not done: the service is not installed or enabled on this
+  machine**, so nothing has been observed running under systemd across a reboot.
+- 2026-12-10: stage C review found a destructive bug of my own making: `unit_path()` preferred
+  `$XDG_CONFIG_HOME` over its explicit `home` argument, so with that variable set the test suite
+  wrote into the real `~/.config/systemd/user/cgw.service` and `test_force_*` overwrote it.
+  Explicit `home` now wins, the unit tests delete the variable, and the case is pinned by a test
+  that runs the suite with it set. Also fixed: `install-unit` embedded `args.db` rather than the
+  effective path, so with `$CGW_DB` set the service would have written one database while the
+  report read another; `cgw report --limit -1` and a corrupt or newer-schema database raised
+  tracebacks instead of a sentence; an unparsable stored timestamp took the whole report down;
+  `ExecStart` did not quote paths containing a space or escape `%`; the unit file was written
+  non-atomically; and re-installing from a different location accused the user of editing it.
+  `test_filters_by_time` only asserted the wanted row was present, so it passed with the filter
+  removed — now it, `--source` and `--limit` all have an excluded row, each mutation-checked.
+  248 tests. `systemd-analyze verify --user`: clean.
+- 2026-12-10: service installed and enabled (`systemctl --user enable --now cgw`), verified live:
+  it starts, records a baseline (2089 flag keys, 17 settings keys), survives a restart without
+  re-baselining or emitting spurious events, and leaves both sources untouched. `%h` expands
+  correctly in the running unit (`ReadOnlyPaths=-/home/user/.claude.json -/home/user/.claude
+  -<settings symlink target>`), and a transient unit with those same properties shows
+  all three source paths read-only inside the namespace while the database directory stays
+  writable — checked with `test -w`, so nothing was written to prove it.
+  **Not yet observed: a real change recorded while running under systemd.** Detection itself is
+  proven against real data in the foreground; forcing one here would mean writing a source file,
+  which this project must never do, so it waits for Anthropic or Rich to change something. The
+  flag set moved three times during this session (2095 -> 2096 -> 2089 keys), so it should not
+  wait long.
+  Noted for later: the service logs only real changes at INFO, so a healthy watcher and a wedged
+  one look alike in the journal. A periodic heartbeat line would fix that.
+- 2026-12-10: cleanup — a stray `cgw.service` written into the real `~/.config/systemd/user/` by
+  the pre-fix `unit_path()` bug (`ExecStart=/x/cgw`, a pytest temp path in `ReadOnlyPaths`) was
+  found and replaced by the real unit. It had never been enabled, so it never ran.

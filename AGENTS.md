@@ -11,7 +11,10 @@ logged within seconds, with an attribution, and nothing is missed while the serv
 ```bash
 uv sync                                          # setup
 uv run cgw watch                                 # run the collector in the foreground
+uv run cgw watch --once                          # one pass, print what changed, exit
 uv run cgw report                                # change timeline
+uv run cgw report -v --key 'flags.*' --since 24h # filtered, with attribution detail
+uv run cgw install-unit                          # write the systemd user unit (does not enable it)
 uv run pytest -q                                 # test
 uv run ruff check . && uv run ruff format --check .   # lint
 systemctl --user status cgw                      # the installed service
@@ -20,22 +23,72 @@ systemctl --user status cgw                      # the installed service
 ## Architecture
 
 - **Sources** (read-only): `~/.claude.json` (flag cache `cachedGrowthBookFeatures`, its fetch time
-  `cachedGrowthBookFeaturesAt`, `cachedExperimentData`, `unpin*LaunchEffort` keys) and the user
-  `settings.json` (`model`, `effortLevel`, `modelSettings.*.effortLevel`, effort-related `env`).
-  `~/.claude/settings.json` is a symlink into `<dotfiles repo>`; resolve it.
+  `cachedGrowthBookFeaturesAt` — epoch **milliseconds**, `cachedExperimentData`,
+  `unpin*LaunchEffort` keys) and the user `settings.json` (`model`, `effortLevel`,
+  `autoCompactWindow`, `switchModelsOnFlag`, the whole `modelSettings` subtree, and `env` names
+  matching `MODEL|EFFORT|THINK|BUDGET|REASON`). `~/.claude/settings.json` is a symlink into
+  `<dotfiles repo>`; resolve it. `cachedFeatureFlags` duplicates
+  `cachedGrowthBookFeatures` exactly, so only the latter is tracked, plus one synthetic
+  `meta.mirror_diverged` boolean. See `docs/adr/0002-flattening-and-tracked-keys.md`.
 - **Collector** (`cgw watch`, systemd user service): inotify on each source's parent directory
   (Claude Code replaces files by rename), debounced. On change: extract, flatten, diff against the
   last stored state, write events. Falls back to polling if inotify is unavailable.
-- **Extract** (pure functions): source JSON → flat `{"key.sub": scalar}` of tracked keys. Empty
-  `{}`/`[]` and `false`/`null` are kept as values (the flag-watch hook learned this the hard way).
-- **Attribution**: flag changes with a new fetch time → `server` plus the Claude Code version.
-  Settings changes → auditd record for the write (pid, exe) when the audit rule is installed;
-  else a matching `/model` or `/effort` command in session transcripts near that time; else
-  `unknown`.
+  Only a read with *no* events ends the debounce: one change arrives as several events, some for
+  names we do not track (the temp file of an atomic write), and treating those as quiet fired a
+  pass mid-burst. `max_wait` caps the deferral, because the flag cache lives in `$HOME`, which
+  churns. A source that is missing, half-written or malformed is skipped with the state intact.
+  The loop and the store are single-threaded: a sqlite connection belongs to its creating thread.
+  The loop runs one pass before waiting, so a change made while the service was down is recorded
+  as the gap it is. A pass that had to skip a source re-arms the debounce (capped) instead of
+  waiting for the next unrelated write. A source directory that does not exist yet is retried
+  every 5 s, which also picks up a re-pointed settings symlink.
+- **Extract** (pure functions): source JSON → flat `{"key.sub": value}` of tracked keys. Only
+  non-empty objects recurse. Empty `{}`/`[]` and `false`/`null` are kept as values (the flag-watch
+  hook learned this the hard way). A non-empty array is one leaf, not one leaf per index: all 24
+  array-valued flags are membership lists. 1,750 flags flatten to 2,095 keys.
+  A literal `.` in a key name is escaped (`a.b` → `a\.b`) so it cannot collide with a nested path.
+  A tracked container that is present but not an object raises `MalformedSource`: treating a
+  truncated read as `{}` would wipe the state. The watch loop must catch it and skip the burst.
+- **Diff** (pure): type-strict, so `0` → `false` is a change; floats compare on their JSON form so
+  `NaN` equals itself. Arrays are compared as multisets — a reorder is not a change — but stored in
+  the order seen.
+- **Attribution**: flag changes with a fetch time that moved *forward* → `server` plus the Claude
+  Code version (one readlink of `~/.local/bin/claude` → `.../versions/<v>`; no process spawn).
+  A fetch time going backwards is a restored backup, not a push. Settings changes → auditd record
+  when available (**detection only; record parsing is not implemented**, auditd is not installed
+  here and ADR 0001 leaves the unprivileged read path unsettled); else a `/model` or `/effort`
+  entry in a session transcript within 15 s, matched in either direction because the write and
+  the transcript append race; else `unknown`. Changes first seen by the startup pass keep a real
+  attribution when there is one, and are `startup_gap` otherwise.
+- **Transcripts**: the tree is ~1.1 GB, so only files whose mtime is near the change are opened,
+  starting with their last 64 KB and reading further back only until the match window is covered
+  (cap 4 MB). A fixed tail lost real commands: measured against the real tree, several `/model`
+  entries had more than 64 KB appended within the window. A tail read usually starts mid-line;
+  that fragment is dropped, unless the cut lands exactly on the newline.
 - **Store**: SQLite at `~/.local/share/claude-growthbook-watcher/cgw.db`. Tables: `state` (last
   flat state per source) and `events` (ts, source, key, old, new, cc_version, fetched_at,
-  attribution, detail). Diffs only, not full snapshots per write.
-- **Report** (`cgw report`): timeline of events, filterable by key pattern and time.
+  attribution, detail). Diffs only, not full snapshots per write. In `events`, an absent key is
+  SQL `NULL` and a `null` value is the text `'null'`; the two must stay distinguishable.
+  `meta` also holds markers written in the same transaction: `seen.<source>` (so a source with no
+  tracked keys is not mistaken for one never seen) and `fetched_ms.<source>` (so the first change
+  after a restart is judged against the real previous fetch time, not called a server push).
+  `$CGW_DB` overrides the path (tests use it). Connections come from `sqlite_setup.py`, vendored
+  from the Organon `sqlite-connection-setup`; readers open `mode=ro`, so `cgw report` never blocks
+  or is blocked by `cgw watch`.
+- **Report** (`cgw report`): timeline oldest first, grouped by local day, filterable by
+  `--key` glob, `--source`, `--since` (`30m`, `24h`, `7d`, a date, or a full timestamp) and
+  `--limit`. `-v` adds the attribution detail, the Claude Code version and the fetch time. Opens
+  the database read-only, so it never blocks the service and never creates a database by looking
+  for one. A bare `--since` date means local midnight, since that is the day the reader means.
+- **Unit** (`cgw install-unit`): writes `~/.config/systemd/user/cgw.service` and prints the
+  `systemctl --user enable --now cgw` line; it never enables or starts anything itself. The unit
+  sets `ReadOnlyPaths` for `~/.claude.json`, `~/.claude` and the real directory behind the
+  settings symlink, as kernel-level defence in depth for the read-only rule, and embeds the
+  effective database path so the service cannot write one database while `cgw report` reads
+  another. Units carry a marker line: one we wrote is replaced, one we did not is never touched
+  without `--force`. Customise with a drop-in (`systemctl --user edit cgw`), not in place.
+  `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME`; the other way round, every
+  test that passed a temporary directory wrote into the real unit directory.
 - Later stages: per-session metrics from transcripts, flag-string diffs between Claude Code
   binaries, flip clustering and before/after comparisons. See `docs/STATUS.md`.
 
