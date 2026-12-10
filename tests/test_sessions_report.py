@@ -10,12 +10,13 @@ from synthetic import SECRET, assistant, system, tool_use, user, write_subagent,
 from test_flag_views import EVENTS, RUNS
 
 from claude_growthbook_watcher.cli import main
+from claude_growthbook_watcher.sessions_report import _flags, _model
 
 # ADR reading: `cgw sessions [--since WHEN] [--project GLOB] [--model GLOB] [--limit N] [-v]` prints
 # a header line (mentions "ingest" and "<n> files"), then per local day a heading
 # `YYYY-MM-DD (Weekday)` and one block per session, oldest first. The first line of a block starts
 # with the HH:MM start time and the project directory name; the block also shows "<n> prompts",
-# "<n> req (+<m> sub)" and a flags line `flags #<wm> (settled #<wm>, <n> passes during)`, which
+# "<n> req (+<m> sub)" and a flags line `flags #<wm> (settled #<wm>, <n> pass(es) during)`, which
 # says `before log`, `gap?` or `down` instead when coverage is unknown. --project matches the
 # project directory name, --model any model the session used, --since works as in `cgw report`,
 # --limit keeps the newest N. -v adds per-model rows, the top tools, derived_from and cost_usd.
@@ -209,13 +210,33 @@ class TestOutput:
 
     def test_flags_line_for_a_session_between_two_pushes(self, populated, capsys):
         _, out, _ = run(capsys)
-        assert re.search(
-            r"flags #2 \(settled #2, 1 passes? during\)", blocks(out)["-home-user-proj"]
-        )
+        assert re.search(r"flags #2 \(settled #2, 1 pass during\)", blocks(out)["-home-user-proj"])
 
     def test_flags_line_when_the_sessions_own_startup_caused_the_push(self, populated, capsys):
         _, out, _ = run(capsys)
         assert re.search(r"flags #0 \(settled #2,", blocks(out)["-home-user-ownproj"])
+
+    @pytest.mark.parametrize(("passes", "words"), [(0, "0 passes"), (1, "1 pass"), (2, "2 passes")])
+    def test_pass_count_is_singular_only_for_one(self, passes, words):
+        row = {"flags_wm_start": 2, "flags_wm_settled": 2, "flag_passes_during": passes}
+        assert _flags(row) == f"flags #2 (settled #2, {words} during)"
+
+    @pytest.mark.parametrize(
+        ("model_switches", "effort_switches", "shown"),
+        [
+            (0, 0, "opus-5/high"),
+            (1, 0, "opus-5/high (+1 switch)"),
+            (1, 1, "opus-5/high (+2 switches)"),
+        ],
+    )
+    def test_switch_count_is_singular_only_for_one(self, model_switches, effort_switches, shown):
+        row = {
+            "model": "claude-opus-5",
+            "effort": "high",
+            "model_switches": model_switches,
+            "effort_switches": effort_switches,
+        }
+        assert _model(row) == shown
 
     @pytest.mark.parametrize(
         ("project", "word"),

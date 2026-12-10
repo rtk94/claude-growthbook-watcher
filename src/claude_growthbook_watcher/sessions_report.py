@@ -164,7 +164,7 @@ def _configs(store: Store, session_id: str) -> list[str]:
 def _flags(s: Row) -> str:
     start, settled = s["flags_wm_start"], s["flags_wm_settled"]
     passes = s["flag_passes_during"]
-    during = f"{passes} passes during"
+    during = f"{passes} pass during" if passes == 1 else f"{passes} passes during"
     if start is None:
         word = _WORDS.get(s["coverage_start"], "unknown")
         if settled is None:
@@ -179,7 +179,8 @@ def _model(s: Row) -> str:
     effort = s["effort"] or "-"
     extra = ""
     if s["model_switches"] or s["effort_switches"]:
-        extra = f" (+{(s['model_switches'] or 0) + (s['effort_switches'] or 0)} switch)"
+        n = (s["model_switches"] or 0) + (s["effort_switches"] or 0)
+        extra = f" (+{n} switch)" if n == 1 else f" (+{n} switches)"
     return f"{model}/{effort}{extra}"
 
 
