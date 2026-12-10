@@ -164,7 +164,7 @@ def _configs(store: Store, session_id: str) -> list[str]:
 def _flags(s: Row) -> str:
     start, settled = s["flags_wm_start"], s["flags_wm_settled"]
     passes = s["flag_passes_during"]
-    during = f"{passes} passes during"
+    during = f"{passes} pass during" if passes == 1 else f"{passes} passes during"
     if start is None:
         word = _WORDS.get(s["coverage_start"], "unknown")
         if settled is None:
