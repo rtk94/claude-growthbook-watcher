@@ -57,14 +57,14 @@ systemctl --user status cgw                      # the installed service
 - **Diff** (pure): type-strict, so `0` → `false` is a change; floats compare on their JSON form so
   `NaN` equals itself. Arrays are compared as multisets — a reorder is not a change — but stored in
   the order seen.
-- **Attribution**: flag changes with a fetch time that moved *forward* → `server` plus the Claude
-  Code version (one readlink of `~/.local/bin/claude` → `.../versions/<v>`; no process spawn).
-  A fetch time going backwards is a restored backup, not a push. Settings changes → auditd record
-  when available (**detection only; record parsing is not implemented**, auditd is not installed
-  here and ADR 0001 leaves the unprivileged read path unsettled); else a `/model` or `/effort`
-  entry in a session transcript within 15 s, matched in either direction because the write and
-  the transcript append race; else `unknown`. Changes first seen by the startup pass keep a real
-  attribution when there is one, and are `startup_gap` otherwise.
+- **Attribution**: a flag change with a fetch time that moved *forward* → `server`, unless it undoes
+  a pass from the last 6 h → `client_switch` (clients share the cache but get different flags, ADR
+  0004). Flag events list the clients running (`/proc/*/exe`). `cc_version` is the installed CLI
+  (readlink `~/.local/bin/claude`), not the writer. A fetch time going backwards is a restored
+  backup. Settings changes → auditd record when available (**detection only; parsing is not
+  implemented**, see ADR 0001); else a `/model` or `/effort` entry in a session transcript within 15
+  s, either side of the write, since the write and the append race; else `unknown`. The startup pass
+  keeps a real attribution when there is one, else `startup_gap`.
 - **Transcripts**: the tree is ~1.1 GB, so only files whose mtime is near the change are opened,
   starting with their last 64 KB and reading further back only until the match window is covered
   (cap 4 MB). A fixed tail lost real commands: measured against the real tree, several `/model`

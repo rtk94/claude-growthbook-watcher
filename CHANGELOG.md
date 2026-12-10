@@ -6,6 +6,13 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Flag writes from different Claude Code clients were logged as server pushes. Every client
+  shares `~/.claude.json` and the server gives each different flags, so the CLI and Claude
+  Desktop flipped the cache back and forth hourly. Changes that undo a recent pass are now
+  `client_switch`, and every flag event lists the Claude Code clients running ([#15]).
+
 ### Added
 
 - `cgw ingest`: reads Claude Code session transcripts incrementally into per-request facts
@@ -46,3 +53,5 @@ First public version.
   `command` (`/model` or `/effort` in a session transcript), `startup_gap` or `unknown`.
 - `cgw report`: change timeline grouped by local day, filterable by key, source, time and count.
 - `cgw install-unit`: writes a systemd user unit that mounts Claude Code's files read-only.
+
+[#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
