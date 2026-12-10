@@ -2,12 +2,12 @@
 
 ## Phases
 
-1. **Collector** (built; the service is not enabled yet): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
+1. **Collector** (done, running as a service): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
    user unit, auditd attribution when the rule exists. Also: add `model` to claude-config's
    flag-watch hook.
    - Stage A (done): `extract`, `diff`, `store`.
    - Stage B (done): `sources`, `version`, `attribute`, `transcripts`, `watch`, `cli`.
-   - Stage C (done, except enabling the service): `report`, `unit`.
+   - Stage C (done): `report`, `unit`, service enabled and verified live.
 2. **Behavior data**: per-session metrics from `~/.claude/projects/**/*.jsonl` (model, effort,
    tokens, tool calls, turns, compactions, errors), joined to the flag state at session start.
 3. **Inference**: flip clustering, before/after comparisons with sample sizes, flag-string diffs
@@ -76,3 +76,20 @@
   `test_filters_by_time` only asserted the wanted row was present, so it passed with the filter
   removed — now it, `--source` and `--limit` all have an excluded row, each mutation-checked.
   248 tests. `systemd-analyze verify --user`: clean.
+- 2026-12-10: service installed and enabled (`systemctl --user enable --now cgw`), verified live:
+  it starts, records a baseline (2089 flag keys, 17 settings keys), survives a restart without
+  re-baselining or emitting spurious events, and leaves both sources untouched. `%h` expands
+  correctly in the running unit (`ReadOnlyPaths=-/home/user/.claude.json -/home/user/.claude
+  -<settings symlink target>`), and a transient unit with those same properties shows
+  all three source paths read-only inside the namespace while the database directory stays
+  writable — checked with `test -w`, so nothing was written to prove it.
+  **Not yet observed: a real change recorded while running under systemd.** Detection itself is
+  proven against real data in the foreground; forcing one here would mean writing a source file,
+  which this project must never do, so it waits for Anthropic or Rich to change something. The
+  flag set moved three times during this session (2095 -> 2096 -> 2089 keys), so it should not
+  wait long.
+  Noted for later: the service logs only real changes at INFO, so a healthy watcher and a wedged
+  one look alike in the journal. A periodic heartbeat line would fix that.
+- 2026-12-10: cleanup — a stray `cgw.service` written into the real `~/.config/systemd/user/` by
+  the pre-fix `unit_path()` bug (`ExecStart=/x/cgw`, a pytest temp path in `ReadOnlyPaths`) was
+  found and replaced by the real unit. It had never been enabled, so it never ran.
