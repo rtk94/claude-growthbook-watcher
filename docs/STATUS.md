@@ -143,3 +143,11 @@
   counts equal the survey (20,235 requests, 22,226 tool calls), 225 requests carry a safeguards
   count, 46 distinct request configs and 41 sessions that changed configs mid-session, backups
   restore at v4 and the scrubbed copy holds no home path or private string at the byte level.
+- 2026-12-10: Phase 2 stage C merged (#12) and deployed. The installed tool was upgraded from
+  `main` and the service restarted: the live database upgraded from schema v3 to v4 and the
+  heartbeat resumed under the new run. `install-unit` wrote the ingest and backup units; both
+  timers are enabled. A manual first ingest re-read all 336 files (the v4 offset reset): 16,397
+  rows, 0 records skipped, 20,280 requests, 22,263 tool calls, 46 distinct request configs, 225
+  requests with a safeguards count, peak memory 859 MB. The first timer-driven run at 15:45 read
+  1 file, wrote 56 rows and peaked at 16 MB in 0.1 s. The first `cgw-backup` run wrote a 0600
+  gzip that restores at v4 and passes `integrity_check`.
