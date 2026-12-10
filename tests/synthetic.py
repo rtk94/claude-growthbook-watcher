@@ -136,3 +136,59 @@ def write_subagent(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(lines(*records))
     return path
+
+
+def api_request(
+    *,
+    ref: str = "req-0000000000000000000000000000001",
+    session: str = "sess-a",
+    ts: str = "2026-12-10T10:00:00.000Z",
+    model: str = "model-x",
+    max_tokens: object = 64000,
+    betas: object = ("beta-a", "beta-b", "beta-c"),
+    thinking: object = None,
+    effort: object = "high",
+    edits: object = None,
+    params: dict | None = None,
+    **extra: object,
+) -> dict:
+    """An ``api-request`` record shaped like the real ones; every free-text field holds SECRET.
+
+    Only the keys the ADR lists are ever meant to be read; ``account`` and the rest are planted.
+    """
+    record: dict = {
+        "type": "api-request",
+        "id": ref,
+        "timestamp": ts,
+        "sessionId": session,
+        "version": "9.9.9",
+        "account": {"uuid": SECRET, "organization": SECRET},
+        "base": SECRET,
+        "tail": SECRET,
+        "thread": SECRET,
+        "keep": SECRET,
+        "cacheControl": SECRET,
+        "requestDigest": SECRET,
+        "shapeHash": SECRET,
+        "querySource": SECRET,
+        "echoWireToolInputs": SECRET,
+        "params": {
+            "model": model,
+            "max_tokens": max_tokens,
+            "betas": list(betas) if isinstance(betas, tuple | list) else betas,
+            "thinking": {"type": "adaptive", "display": "summarized"}
+            if thinking is None
+            else thinking,
+            "output_config": {"effort": effort},
+            "context_management": {
+                "edits": [{"type": "clear_thinking_20251015", "keep": SECRET}]
+                if edits is None
+                else edits
+            },
+            "messages": [{"role": "user", "content": SECRET}],
+        },
+    }
+    if params is not None:
+        record["params"] = params
+    record.update(extra)
+    return record
