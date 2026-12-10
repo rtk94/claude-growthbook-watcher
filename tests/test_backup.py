@@ -22,7 +22,10 @@ from claude_growthbook_watcher.sqlite_setup import connect_writer, write
 # integrity check or any other failure prints a sentence on stderr, exits 1 and writes nothing.
 # ADR reading: `--db` works after the subcommand as for the other commands.
 
-NAME = re.compile(r"cgw-\d{8}T\d{6}Z\.db\.gz")
+NAME = re.compile(r"cgw-(?:scrubbed-)?\d{8}T\d{6}Z\.db\.gz")
+REAL = re.compile(r"cgw-\d{8}T\d{6}Z\.db\.gz")
+SCRUBBED = re.compile(r"cgw-scrubbed-\d{8}T\d{6}Z\.db\.gz")
+PLANTED = "detail at " + "/home/" + "someone/" + "secretproj"  # built at runtime: leak-scan safe
 PROJECT = "-home-user-secretproj"
 
 
@@ -60,6 +63,7 @@ def populated(env):
         " VALUES ('2026-12-10T09:00:00.000000+00:00', 'flags', 'flags.a', 'false', 'true',"
         " 'server')"
     )
+    conn.execute("UPDATE events SET detail = ?", (PLANTED,))
     conn.commit()
     conn.close()
     return home, db
@@ -72,6 +76,14 @@ def out(tmp_path):
 
 def backups(directory):
     return sorted(p for p in directory.iterdir() if NAME.fullmatch(p.name))
+
+
+def real(directory):
+    return sorted(p.name for p in directory.iterdir() if REAL.fullmatch(p.name))
+
+
+def scrubbed_files(directory):
+    return sorted(p.name for p in directory.iterdir() if SCRUBBED.fullmatch(p.name))
 
 
 def restore(path, to):
@@ -90,6 +102,11 @@ def table_counts(db):
         return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}
     finally:
         conn.close()
+
+
+def real_backup(directory):
+    (name,) = real(directory)
+    return directory / name
 
 
 def run(capsys, *args):
@@ -312,6 +329,8 @@ class TestRotation:
             "notes.txt": b"keep me",
             "cgw-latest.db": b"plain db name",
             "cgw-20260101T000000Z.db": b"not gzipped name",
+            "cgw-20260101T000000Z.db.gz.bak": b"suffix after the name",
+            "old-cgw-20260101T000000Z.db.gz": b"prefix before the name",
             "other-20260101T000000Z.db.gz": b"other prefix",
             "cgw.db.gz": b"no stamp",
             ".hidden": b"dot",
@@ -388,6 +407,22 @@ class TestScrub:
         capsys.readouterr()
         assert main(["sessions", "--db", str(copy)]) == 0
 
+    def test_event_details_are_nulled_in_the_copy_and_kept_in_a_plain_backup(
+        self, populated, out, tmp_path, capsys
+    ):
+        copy = self.scrubbed(populated, out, tmp_path, capsys)
+        conn = sqlite3.connect(copy)
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE detail IS NOT NULL").fetchone() == (
+            0,
+        )
+        assert PLANTED.encode() not in copy.read_bytes()
+        conn.close()
+        run(capsys, out)
+        plain = restore(real_backup(out), tmp_path / "plain.db")
+        conn = sqlite3.connect(plain)
+        assert conn.execute("SELECT detail FROM events").fetchone() == (PLANTED,)
+        conn.close()
+
     def test_an_unscrubbed_backup_keeps_the_names(self, populated, out, tmp_path, capsys):
         run(capsys, out)
         copy = restore(backups(out)[0], tmp_path / "plain.db")
@@ -421,3 +456,70 @@ class TestScrub:
                         assert not value.startswith("/"), (table, value)
                         assert "-home-" not in value, (table, value)
         conn.close()
+
+
+class TestScrubbedNaming:
+    def test_a_scrubbed_backup_is_named_scrubbed(self, populated, out, capsys):
+        run(capsys, out, "--scrub")
+        assert len(scrubbed_files(out)) == 1 and real(out) == []
+
+    def test_a_scrub_never_pushes_a_real_backup_out(self, populated, out, capsys):
+        old = seed_old(out, 3)
+        run(capsys, out, "--scrub", "--keep", "1")
+        run(capsys, out, "--scrub")  # default keep: real ones untouched too
+        assert real(out) == old
+        assert 1 <= len(scrubbed_files(out)) <= 2  # two stamps if the clock ticked between runs
+
+    def test_scrubbed_copies_are_pruned_only_when_keep_is_given(self, populated, out, capsys):
+        out.mkdir(exist_ok=True)
+        for day in (1, 2, 3):
+            (out / f"cgw-scrubbed-202601{day:02d}T000000Z.db.gz").write_bytes(b"x")
+        run(capsys, out, "--scrub")
+        assert len(scrubbed_files(out)) == 4
+        run(capsys, out, "--scrub", "--keep", "2")
+        assert len(scrubbed_files(out)) == 2
+
+    def test_a_plain_backup_never_prunes_scrubbed_ones(self, populated, out, capsys):
+        out.mkdir(exist_ok=True)
+        for day in (1, 2, 3):
+            (out / f"cgw-scrubbed-202601{day:02d}T000000Z.db.gz").write_bytes(b"x")
+        seed_old(out, 3)
+        run(capsys, out, "--keep", "1")
+        assert len(scrubbed_files(out)) == 3
+        assert len(real(out)) == 1
+
+
+class TestPruneNeverDeletesTheNewFile:
+    def test_a_future_dated_backup_does_not_displace_the_new_one(self, populated, out, capsys):
+        out.mkdir()
+        future = out / "cgw-29990101T000000Z.db.gz"
+        future.write_bytes(gzip.compress(b"future"))
+        rc, stdout, _ = run(capsys, out, "--keep", "1")
+        assert rc == 0
+        written = stdout.strip()
+        assert os.path.exists(written)
+        assert len(real(out)) == 1 and not future.exists()
+
+
+class TestStaleTemporaries:
+    def test_old_own_temp_files_are_removed_and_fresh_ones_kept(self, populated, out, capsys):
+        out.mkdir()
+        stale = [out / ".backup-old.db", out / ".partial-ab12-cgw-x.db.gz"]
+        fresh = [out / ".backup-new.db", out / ".partial-cd34-cgw-x.db.gz"]
+        other = out / ".keep-me"
+        for path in (*stale, *fresh, other):
+            path.write_bytes(b"x")
+        long_ago = time.time() - 25 * 3600
+        for path in (*stale, other):
+            os.utime(path, (long_ago, long_ago))
+        assert run(capsys, out)[0] == 0
+        assert not any(p.exists() for p in stale)
+        assert all(p.exists() for p in fresh) and other.exists()
+
+    def test_a_failed_run_leaves_the_directory_alone(self, env, out, capsys):
+        out.mkdir()
+        stale = out / ".backup-old.db"
+        stale.write_bytes(b"x")
+        os.utime(stale, (1, 1))
+        assert run(capsys, out)[0] == 1  # no source database
+        assert stale.exists()

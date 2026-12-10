@@ -75,10 +75,17 @@ running in the background.
 ```bash
 uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher
 cgw watch --once               # one pass: record a baseline, print what changed, exit
-cgw install-unit               # write ~/.config/systemd/user/cgw.service (does not start it)
+cgw install-unit               # write the systemd user units (does not start them)
 systemctl --user daemon-reload
 systemctl --user enable --now cgw
+systemctl --user enable --now cgw-ingest.timer cgw-backup.timer   # optional, see below
 ```
+
+`install-unit` writes five files under `~/.config/systemd/user/`: `cgw.service` (the watcher),
+`cgw-ingest.service` and `cgw-ingest.timer` (transcript ingest every 15 minutes), and
+`cgw-backup.service` and `cgw-backup.timer` (a daily backup into
+`~/.local/share/claude-growthbook-watcher/backups`, newest 7 kept). The timers are optional; the
+watcher does not need them.
 
 To upgrade, run the same `uv tool install` with `--force`, then `systemctl --user restart cgw`.
 
@@ -113,8 +120,16 @@ model and effort, token and tool counts, and the flag state it started under:
 ```bash
 cgw ingest                                  # read new transcript lines
 cgw sessions --since 7d                     # one block per session, oldest first
-cgw sessions -v --project '*myproject*'     # per-model rows, top tools, cost
+cgw sessions -v --project '*myproject*'     # per-model rows, top tools, cost, request configs
+cgw backup ~/cgw-backups                    # consistent gzipped copy, newest 7 kept
+cgw backup ~/cgw-backups --keep 14 --scrub  # keep 14; scrub project names and paths for sharing
 ```
+
+`sessions -v` also shows each session's request configs (a hash of the model, token limit, effort,
+thinking mode and beta list a request was sent with), and which betas a later config added (`+`)
+or dropped (`-`) against the first. `cgw backup` uses SQLite's online backup, so it is safe while
+the watcher and ingest run; it writes `cgw-<UTC stamp>.db.gz` with mode 0600 and checks integrity
+before writing. Restore with `gunzip -c cgw-<stamp>.db.gz > cgw.db` while the service is stopped.
 
 The flags line shows `before log`, `gap?` or `down` when the collector was not watching and the
 flag state is unknown. `--model GLOB` and `--limit N` also work.
@@ -196,7 +211,7 @@ Known limitations:
   compactions, API errors, retries), with no text stored
 - [x] Flag join: link every request to the flag state in effect, with collector coverage tracking
 - [x] `cgw sessions`: per-session metrics report
-- [ ] Ingest on a timer, request settings (betas, limits, thinking mode), `cgw backup`
+- [x] Ingest on a timer, request settings (betas, limits, thinking mode), `cgw backup`
 
 **Phase 3: inference** ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2))
 

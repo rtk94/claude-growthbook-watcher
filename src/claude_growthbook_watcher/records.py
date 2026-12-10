@@ -5,6 +5,7 @@ thinking, tool input and output, error messages, titles and paths are never read
 they cannot be stored by accident. Every field is optional; a missing one becomes ``None``.
 """
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ class Facts:
     tool_results: list[dict] = field(default_factory=list)
     marks: list[dict] = field(default_factory=list)
     sessions: list[dict] = field(default_factory=list)
+    request_configs: list[dict] = field(default_factory=list)
     skipped: int = 0  # a wanted record that lacked a required key
 
 
@@ -63,6 +65,8 @@ def facts_from_record(record: Any, *, file_session_id: str | None = None) -> Fac
         _cost_state(record, facts, file_session_id)
     elif kind == "derived-from":
         _derived_from(record, facts, file_session_id)
+    elif kind == "api-request":
+        _api_request(record, facts)
     return facts
 
 
@@ -347,3 +351,53 @@ def _derived_from(record: dict, facts: Facts, file_session_id: str | None) -> No
             "derived_via": _enum(first.get("via")),
         }
     )
+
+
+def _api_request(record: dict, facts: Facts) -> None:
+    """The settings one request was sent with (ADR 0003 stage C).
+
+    Read: ``id``, ``timestamp``, ``sessionId`` and, from ``params``, the model, ``max_tokens``,
+    ``betas``, ``thinking``, ``output_config.effort`` and the *types* of
+    ``context_management.edits``.
+    Never read: ``account``, ``keep``, ``messages`` and the rest. ``safeguards`` is only counted.
+    Betas and edit types must look like identifiers, so free text cannot get in through them.
+    """
+    ref, session = _text(record.get("id")), _text(record.get("sessionId"))
+    ts = _ts(record.get("timestamp"))
+    if ref is None or session is None or ts is None:
+        facts.skipped += 1
+        return
+    params = _dict(record.get("params"))
+    thinking = _dict(params.get("thinking"))
+    raw_betas = params.get("betas")
+    betas = sorted(
+        {b for b in raw_betas if _enum(b) is not None} if isinstance(raw_betas, list) else ()
+    )
+    raw_edits = _dict(params.get("context_management")).get("edits")
+    edits = [
+        kind
+        for edit in (raw_edits if isinstance(raw_edits, list) else [])
+        if (kind := _enum(_dict(edit).get("type"))) is not None
+    ]
+    safeguards = params.get("safeguards")
+    row = {
+        "request_ref": ref,
+        "ts": ts,
+        "session_id": session,
+        "model": _enum(params.get("model")),
+        "max_tokens": _int(params.get("max_tokens")),
+        "effort": _enum(_dict(params.get("output_config")).get("effort")),
+        "thinking_type": _enum(thinking.get("type")),
+        "thinking_display": _enum(thinking.get("display")),
+        "thinking_budget": _int(thinking.get("budget_tokens")),
+        "betas_json": json.dumps(betas),
+        "context_edits_json": json.dumps(edits),
+        "safeguards_count": len(safeguards) if isinstance(safeguards, list) else None,
+    }
+    # Not the ref, time, session or safeguards count: two requests with the same settings must
+    # share a hash, and the hash is over what was kept, so a dropped value cannot split a config.
+    identity = [row[k] for k in ("model", "max_tokens", "effort", "thinking_type")]
+    identity += [row["thinking_display"], row["thinking_budget"], betas, edits]
+    digest = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode())
+    row["config_hash"] = digest.hexdigest()[:16]
+    facts.request_configs.append(row)

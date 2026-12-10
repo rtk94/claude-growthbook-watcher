@@ -241,3 +241,57 @@ class TestCli:
         assert "--force" in capsys.readouterr().err
         assert (unit_dir(home) / "cgw-ingest.timer").read_text() == "# mine\n"
         assert main(["install-unit", "--force"]) == 0
+
+
+def test_every_unit_is_checked_before_any_is_written(tmp_path):
+    install_unit(home=tmp_path, exec_path="/old/cgw")
+    main = unit_dir(tmp_path) / "cgw.service"
+    (unit_dir(tmp_path) / "cgw-backup.timer").write_text("# mine\n")
+    before = main.read_bytes()
+    with pytest.raises(UnitExists):
+        install_unit(home=tmp_path, exec_path="/new/cgw")
+    assert main.read_bytes() == before and b"/old/cgw" in before
+
+
+def test_the_cli_refuses_without_touching_the_watcher_unit(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CGW_DB", str(tmp_path / "cgw.db"))
+    assert main(["install-unit"]) == 0
+    watcher = unit_dir(home) / "cgw.service"
+    watcher.write_text(watcher.read_text().replace("watch", "watch --debounce 9"))
+    (unit_dir(home) / "cgw-backup.timer").write_text("# mine\n")
+    before = watcher.read_bytes()
+    capsys.readouterr()
+    assert main(["install-unit"]) == 1
+    assert watcher.read_bytes() == before
+
+
+def test_a_write_error_is_a_sentence_and_leaves_no_temporary_file(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CGW_DB", str(tmp_path / "cgw.db"))
+
+    def broken(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr("claude_growthbook_watcher.unit.os.replace", broken)
+    assert main(["install-unit"]) == 1
+    err = capsys.readouterr().err
+    assert "No space left" in err and "Traceback" not in err
+    directory = unit_dir(home)
+    assert not directory.exists() or not [p for p in directory.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_the_oneshots_have_a_start_timeout(tmp_path):
+    units = installed(tmp_path)
+    assert line(units["cgw-ingest.service"], "TimeoutStartSec") == "30min"
+    assert line(units["cgw-backup.service"], "TimeoutStartSec") == "15min"
+
+
+def test_ingest_keeps_normal_io_priority_so_it_cannot_starve_the_watcher(tmp_path):
+    units = installed(tmp_path)
+    assert "IOSchedulingClass" not in units["cgw-ingest.service"]
+    assert line(units["cgw-ingest.service"], "Nice") == "10"

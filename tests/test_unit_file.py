@@ -89,7 +89,7 @@ def test_the_marker_tells_the_reader_to_use_a_drop_in(tmp_path):
 
 def test_no_temporary_file_is_left_behind(tmp_path):
     written = install_unit(home=tmp_path, exec_path="/x/cgw")
-    assert [path.name for path in written.parent.iterdir()] == ["cgw.service"]
+    assert not [path for path in written.parent.iterdir() if path.name.endswith(".tmp")]
 
 
 def test_xdg_config_home_is_honoured_when_no_home_is_given(tmp_path, monkeypatch):

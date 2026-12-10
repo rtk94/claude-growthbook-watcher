@@ -150,6 +150,7 @@ def api_request(
     effort: object = "high",
     edits: object = None,
     params: dict | None = None,
+    safeguards: object = ...,
     **extra: object,
 ) -> dict:
     """An ``api-request`` record shaped like the real ones; every free-text field holds SECRET.
@@ -190,5 +191,8 @@ def api_request(
     }
     if params is not None:
         record["params"] = params
+    if safeguards is not ...:
+        # Real records carry it inside ``params`` (225 of 15,657 checked), never at the top.
+        record["params"]["safeguards"] = safeguards
     record.update(extra)
     return record

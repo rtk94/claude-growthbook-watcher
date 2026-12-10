@@ -20,7 +20,8 @@ from claude_growthbook_watcher.store import _V1, _V2, _V3, SCHEMA_VERSION, Store
 FREE = f"{SECRET} with spaces; and punctuation!"
 COLUMNS = (
     "request_ref", "ts", "session_id", "model", "max_tokens", "effort", "thinking_type",
-    "thinking_display", "betas_json", "context_edits_json", "safeguards_count", "config_hash",
+    "thinking_display", "thinking_budget", "betas_json", "context_edits_json", "safeguards_count",
+    "config_hash",
 )  # fmt: skip
 
 
@@ -111,6 +112,24 @@ class TestParsing:
         assert facts_from_record(assistant(msg="m1")).request_configs == []
         blob = {"type": "api-request-blob", "id": "r", "params": {"model": "x"}}
         assert facts_from_record(blob).request_configs == []
+
+
+class TestThinkingBudget:
+    def test_the_budget_is_kept(self):
+        row = one(api_request(thinking={"type": "enabled", "budget_tokens": 8000}))
+        assert row["thinking_budget"] == 8000
+
+    def test_it_is_none_when_absent_or_not_a_number(self):
+        assert one(api_request())["thinking_budget"] is None
+        for bad in ("lots", True, None, 1.5):
+            row = one(api_request(thinking={"type": "enabled", "budget_tokens": bad}))
+            assert row["thinking_budget"] is None
+
+    def test_the_budget_is_part_of_the_hash(self):
+        a = one(api_request(thinking={"type": "enabled", "budget_tokens": 8000}))
+        b = one(api_request(thinking={"type": "enabled", "budget_tokens": 16000}))
+        c = one(api_request(thinking={"type": "enabled"}))
+        assert len({a["config_hash"], b["config_hash"], c["config_hash"]}) == 3
 
 
 class TestEnumValidation:

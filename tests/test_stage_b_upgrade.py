@@ -32,7 +32,9 @@ def test_a_v2_database_upgrades_to_current_with_rows_intact(tmp_path):
     db = tmp_path / "cgw.db"
     build(db, version=2)
     with Store(db) as store:
-        assert store.schema_version() == SCHEMA_VERSION == 3
+        assert store.schema_version() == SCHEMA_VERSION
+        names = {r["name"] for r in store.rows("SELECT name FROM sqlite_master")}
+        assert {"tie_alternatives", "events_flags_ts", "session_metrics"} <= names  # the v3 objects
         assert store.load_state("flags") == {"flags.a": True}
     conn = sqlite3.connect(db)
     try:

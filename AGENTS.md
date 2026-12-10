@@ -16,7 +16,8 @@ uv run cgw report                                # change timeline
 uv run cgw report -v --key 'flags.*' --since 24h # filtered, with attribution detail
 uv run cgw ingest [--full]                       # transcripts -> requests/tool_calls/marks (incremental)
 uv run cgw sessions [-v] [--since 24h] [--project G] [--model G]  # per-session metrics + flag state
-uv run cgw install-unit                          # write the systemd user unit (does not enable it)
+uv run cgw backup DIR [--keep 7] [--scrub]       # online-backup the db to DIR/cgw-<stamp>.db.gz
+uv run cgw install-unit                          # write the systemd user units (does not enable)
 uv tool install --force --python 3.13 git+file://$PWD@main   # what the service runs; redo after merges
 uv run pytest -q                                 # test
 python3 scripts/leak_scan.py -- HEAD --not origin/main   # what a push would leak
@@ -84,17 +85,17 @@ systemctl --user status cgw                      # the installed service
   `--limit`. `-v` adds the attribution detail, the Claude Code version and the fetch time. Opens
   the database read-only, so it never blocks the service and never creates a database by looking
   for one. A bare `--since` date means local midnight, since that is the day the reader means.
-- **Unit** (`cgw install-unit`): writes `~/.config/systemd/user/cgw.service` and prints the
-  `systemctl --user enable --now cgw` line; it never enables or starts anything itself. The unit
-  sets `ReadOnlyPaths` for `~/.claude.json`, `~/.claude` and the real directory behind the
+- **Unit** (`cgw install-unit`): writes `~/.config/systemd/user/cgw.service` plus oneshot
+  `cgw-ingest` and `cgw-backup` services with timers (15 min, daily), and prints the `systemctl
+  --user enable` lines; it never enables or starts anything itself. Files are checked before any is
+  written. The units set `ReadOnlyPaths` for `~/.claude.json`, `~/.claude` and the real directory behind the
   settings symlink, as kernel-level defence in depth for the read-only rule, and embeds the
   effective database path so the service cannot write one database while `cgw report` reads
   another. Units carry a marker line: one we wrote is replaced, one we did not is never touched
   without `--force`. Customise with a drop-in (`systemctl --user edit cgw`), not in place.
-  The unit runs whichever `cgw` ran `install-unit`, so run it from a `uv tool install` of `main`,
-  never from this checkout: the checkout's `.venv` is an editable install, so a restart would run
-  whatever branch is checked out, and a feature branch's schema migration would leave `main`'s code
-  refusing the live database.
+  Units run whichever `cgw` ran `install-unit`: use a `uv tool install` of `main`, never this
+  checkout (editable `.venv`: a restart runs the checked-out branch, and a branch's migration
+  would leave `main`'s code refusing the live database).
   `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME`; the other way round, every
   test that passed a temporary directory wrote into the real unit directory.
 - **Session metrics** (`cgw ingest`, ADR 0003 stage A; schema v2): `records.py` (pure, one parsed
@@ -103,16 +104,14 @@ systemctl --user status cgw                      # the installed service
   `rb` only; per-file byte offset after the last newline; chunked `BEGIN IMMEDIATE` writes with the
   offset in the same transaction; `flock` on `<db>.ingest.lock`; a deleted file is only marked
   `missing_since`). `Store.write_facts` upserts by natural key (`message.id`, `tool_use.id`, record
-  `uuid`): the earliest `ts` wins, then the smaller session id, so file order never matters.
-  Tables `sessions`, `requests`, `tool_calls`, `tool_results`, `marks`, `transcript_files`,
+  `uuid`): the earliest `ts` wins, then the smaller session id, so file order never matters; a same-ts
+  copy of the same session is merged (NULL never overwrites, else max). Tables `sessions`, `requests`, `tool_calls`, `tool_results`, `marks`, `transcript_files`,
   `collector_runs`, `tie_alternatives`. User text that Claude Code injects
   (`local-command-stdout`, `system-reminder`, `wake`, ... a fixed list) is a mark of kind
   `injected`, not a `prompt` (ADR 0003 amendment). `cgw ingest` prints `ties` and `moved` (copies
   of one fact in several sessions); a missing projects directory is an error (exit 1), never "all
-  files deleted". An interrupted file stores NULL
-  size/mtime so the next run resumes instead of skipping it.
-- **Flag join** (ADR 0003 stage B; schema v3, added after v2, so a database a stage A build made upgrades in
-  place on the next write-open).
+  files deleted". An interrupted file stores NULL size/mtime so the next run resumes.
+- **Flag join** (ADR 0003 stage B; schema v3: a stage A database upgrades on the next write-open).
   `flagstate.py` (pure): `state_at(current, events_after)` undoes events newest first;
   `coverage(ts, runs)` is `before_log`/`observed`/`gap_quiet`/`gap_changed`/`down`. `cgw watch`
   writes a `collector_runs` row at start, the flag events its startup pass wrote, and a 60 s
@@ -123,8 +122,13 @@ systemctl --user status cgw                      # the installed service
   `flagstate.coverage`. `cgw sessions` (`sessions_report.py`) reads them read-only. After each
   ingest `Store.resolve_ties` gives a copy held by several sessions at one ts to the session whose
   earliest record is earliest (smaller id on equal starts), from `tie_alternatives`.
-- Later stages: scheduling, request config and backup (ADR 0003 C), flag-string diffs between Claude Code
-  binaries, flip clustering and before/after comparisons. See `docs/STATUS.md`.
+- **Request config and backup** (ADR 0003 stage C; schema v4, resets offsets like v3):
+  `records._api_request` → `request_configs` (model, limits, effort, thinking, sorted betas, edit
+  *types*, `safeguards_count`, `config_hash`); betas and types must look like identifiers;
+  `account`, `keep` and `safeguards` contents are never read. Takes part in tie resolution.
+  `backup.py` (Organon `sqlite-online-backup`): snapshot, integrity check, gzip, 0600, rename,
+  prune (scrubbed copies rotate apart). The db directory must stay writable (WAL `-shm`), so the
+  backup unit never locks it. Later stages: `docs/STATUS.md`.
 
 ## Non-negotiables
 
