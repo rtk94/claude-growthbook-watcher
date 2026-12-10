@@ -74,6 +74,25 @@ ids, usernames, home directory paths, hostnames or IP addresses. Use `/home/user
 `-home-user-...` and invented ids. The helpers in `tests/synthetic.py` build realistic records
 from made-up values.
 
+### The leak scan
+
+Every pull request runs `scripts/leak_scan.py` over its commits. It fails on home directory paths,
+private IP addresses and binary files in what the PR adds. Run it yourself before pushing:
+
+```bash
+python3 scripts/leak_scan.py -- HEAD --not origin/main
+```
+
+To run it on every push, with your own private strings (your email address, hostnames, domains)
+listed one per line in `~/.config/cgw-leak/patterns.txt`:
+
+```bash
+git config core.hooksPath scripts/hooks
+```
+
+Also check that your commits don't carry an address you'd rather keep private: GitHub's
+"Keep my email addresses private" setting gives you a `noreply` address to commit with.
+
 ## Commit messages
 
 Write the subject in the imperative ("Add report --json", not "Added"), under about 70

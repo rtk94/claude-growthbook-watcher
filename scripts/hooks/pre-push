@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Git pre-push hook: run the leak scan over the commits this push would publish.
+# Opt in with:  git config core.hooksPath scripts/hooks
+# Private literals come from $CGW_LEAK_PATTERNS or ~/.config/cgw-leak/patterns.txt (see
+# scripts/leak_scan.py). Bypass in an emergency with `git push --no-verify`, then scan by hand.
+set -euo pipefail
+
+remote=${1:?remote name}
+root=$(git rev-parse --show-toplevel)
+scanner="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/leak_scan.py"
+zero=0000000000000000000000000000000000000000
+status=0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [[ -z ${local_ref:-} ]] && continue
+  [[ $local_sha == "$zero" ]] && continue # deleting a branch publishes nothing
+  if [[ $remote_sha == "$zero" ]]; then
+    # A new branch: scan only what no ref of this remote already has.
+    revs=("$local_sha" --not "--remotes=$remote")
+  else
+    revs=("$local_sha" --not "$remote_sha")
+  fi
+  if ! python3 "$scanner" --repo "$root" -- "${revs[@]}"; then
+    echo "pre-push: refusing to push $local_ref to $remote_ref" >&2
+    status=1
+  fi
+done
+
+exit "$status"

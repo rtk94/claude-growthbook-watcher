@@ -24,3 +24,14 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - run: uv run pytest -q
+
+  leak-scan:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Generic patterns only (home directories, private IPs, binary files): maintainers keep
+      # their private literals locally and scan with the pre-push hook.
+      - run: python3 scripts/leak_scan.py -- HEAD --not "origin/${{ github.base_ref }}"
