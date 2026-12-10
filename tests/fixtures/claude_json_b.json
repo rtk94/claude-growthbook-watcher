@@ -1,0 +1,29 @@
+{
+  "numStartups": 1241,
+  "userID": "fixture-user",
+  "cachedGrowthBookFeaturesAt": 1796880000000,
+  "cachedFeatureFlagsAt": 1796880000000,
+  "cachedGrowthBookFeatures": {
+    "tengu_velvet_hammer_opus_5": true,
+    "tengu_new": "on",
+    "tengu_1p_event_batch_config": {"scheduledDelayMillis": 30000, "maxQueueSize": 4096},
+    "tengu_velvet_ibis": {"activated": true},
+    "tengu_null_flag": null,
+    "tengu_false": false,
+    "tengu_velvet_moth": 0.1,
+    "tengu_velvet_marble": 64,
+    "tengu_harbor_owl": "off",
+    "tengu_hazy_hopper": ["enterprise", "team"],
+    "tengu_woven_ladder": ["agent", "http", "mcp_tool"],
+    "tengu_vellum_ash": [],
+    "tengu_harbor_ledger": [{"marketplace": "official", "plugin": "telegram"}, {"marketplace": "official", "plugin": "discord"}]
+  },
+  "cachedFeatureFlags": {
+    "tengu_velvet_hammer_opus_5": false
+  },
+  "cachedExperimentData": {
+    "tengu_amber_prism": {"experimentId": "tengu_amber_prism", "variationId": 0, "value": false}
+  },
+  "unpinOpus48LaunchEffort": true,
+  "unpinOpus5LaunchEffort": false
+}

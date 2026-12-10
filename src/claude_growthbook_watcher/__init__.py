@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from claude-growthbook-watcher!")
+"""Watch Claude Code's GrowthBook flags and model/effort settings, and log every change."""
