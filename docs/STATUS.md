@@ -56,8 +56,8 @@
   running is `server`. 180 tests, stable over three runs.
 - 2026-12-10: stage C — `cgw report` (timeline by local day, `--key`/`--source`/`--since`/`--limit`,
   `-v` detail, read-only connection) and `cgw install-unit`. The unit sets `ReadOnlyPaths` for
-  `~/.claude.json`, `~/.claude` and `<dotfiles repo>` (where the settings symlink
-  really points), checked with `systemd-analyze verify --user`: clean. install-unit deliberately
+  `~/.claude.json`, `~/.claude` and the dotfiles directory the settings symlink really points
+  into, checked with `systemd-analyze verify --user`: clean. install-unit deliberately
   does not enable or start the service, and refuses to overwrite an edited unit without `--force`.
   Verified `cgw report` against really-recorded events: the `startup_gap` and `server` changes from
   the stage B run render correctly, and a missing database is a clear message, not a traceback,
@@ -79,8 +79,8 @@
 - 2026-12-10: service installed and enabled (`systemctl --user enable --now cgw`), verified live:
   it starts, records a baseline (2089 flag keys, 17 settings keys), survives a restart without
   re-baselining or emitting spurious events, and leaves both sources untouched. `%h` expands
-  correctly in the running unit (`ReadOnlyPaths=-/home/user/.claude.json -/home/user/.claude
-  -<settings symlink target>`), and a transient unit with those same properties shows
+  correctly in the running unit (`ReadOnlyPaths=-$HOME/.claude.json -$HOME/.claude
+  -<settings symlink target>`, with `$HOME` expanded), and a transient unit with those same properties shows
   all three source paths read-only inside the namespace while the database directory stays
   writable — checked with `test -w`, so nothing was written to prove it.
   **Not yet observed: a real change recorded while running under systemd.** Detection itself is

@@ -252,7 +252,7 @@ class TestWatchLoop:
         assert (event.key, event.new, event.attribution) == ("flags.tengu_a", True, "server")
 
     def test_a_settings_rewrite_through_a_symlink_is_seen(self, tmp_path):
-        """~/.claude/settings.json is a symlink into claude-config; the watch must follow it."""
+        """~/.claude/settings.json is a symlink into a dotfiles repo; the watch must follow it."""
         home = tmp_path / "home"
         (home / ".claude").mkdir(parents=True)
         real = tmp_path / "config-repo" / "settings.json"

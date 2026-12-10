@@ -3,8 +3,10 @@ name = "claude-growthbook-watcher"
 version = "0.1.0"
 description = "Watch Claude Code GrowthBook flags and model/effort settings; log every change with attribution."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
-    { email = "46013636+rtk94@users.noreply.github.com" }
+    { name = "Richard Knepp", email = "46013636+rtk94@users.noreply.github.com" }
 ]
 requires-python = ">=3.13"
 dependencies = [
