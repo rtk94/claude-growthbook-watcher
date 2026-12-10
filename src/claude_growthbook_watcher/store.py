@@ -104,9 +104,25 @@ class Store:
     def close(self) -> None:
         self._conn.close()
 
+    def latest_event_id(self) -> int:
+        """The highest event id, or 0 when there are none."""
+        row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS id FROM events").fetchone()
+        return int(row["id"])
+
     def schema_version(self) -> int:
         row = self._conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
         return int(row["value"]) if row else 0
+
+    def get_marker(self, key: str) -> str | None:
+        """A small durable value kept beside the state, e.g. the last fetch time we saw.
+
+        Markers exist because some facts must survive a restart but must not be diffed: the flag
+        cache's fetch time moves on every fetch, so tracking it as state would emit an event each
+        time Claude Code talked to the server, and losing it on restart mislabels the next change
+        as a server push.
+        """
+        row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
 
     def load_state(self, source: str) -> dict[str, Any]:
         rows = self._conn.execute(
@@ -125,6 +141,7 @@ class Store:
         fetched_at: str | None = None,
         attribution: str = "unknown",
         detail: str | None = None,
+        markers: dict[str, str] | None = None,
     ) -> int:
         """Write ``changes`` as events and replace ``source``'s state, in one transaction.
 
@@ -144,6 +161,13 @@ class Store:
                 detail=detail,
             )
             self._replace_state(cursor, source, new_state, ts)
+            if markers:
+                # In the same transaction, so a marker can never claim a state we failed to write.
+                cursor.executemany(
+                    "INSERT INTO meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    sorted(markers.items()),
+                )
         return len(changes)
 
     def query_events(
@@ -152,6 +176,7 @@ class Store:
         source: str | None = None,
         key_glob: str | None = None,
         since: str | None = None,
+        after_id: int | None = None,
         limit: int | None = None,
     ) -> list[Event]:
         """Events newest first, optionally filtered."""
@@ -160,6 +185,11 @@ class Store:
         if source is not None:
             clauses.append("source = ?")
             params.append(source)
+        if after_id is not None:
+            # Identity, not position: "the N newest rows" is not the same set as "the rows this
+            # pass wrote" once another process can write too.
+            clauses.append("id > ?")
+            params.append(after_id)
         if key_glob is not None:
             clauses.append("key GLOB ?")
             params.append(key_glob)

@@ -11,6 +11,7 @@ logged within seconds, with an attribution, and nothing is missed while the serv
 ```bash
 uv sync                                          # setup
 uv run cgw watch                                 # run the collector in the foreground
+uv run cgw watch --once                          # one pass, print what changed, exit
 uv run cgw report                                # change timeline
 uv run pytest -q                                 # test
 uv run ruff check . && uv run ruff format --check .   # lint
@@ -30,6 +31,15 @@ systemctl --user status cgw                      # the installed service
 - **Collector** (`cgw watch`, systemd user service): inotify on each source's parent directory
   (Claude Code replaces files by rename), debounced. On change: extract, flatten, diff against the
   last stored state, write events. Falls back to polling if inotify is unavailable.
+  Only a read with *no* events ends the debounce: one change arrives as several events, some for
+  names we do not track (the temp file of an atomic write), and treating those as quiet fired a
+  pass mid-burst. `max_wait` caps the deferral, because the flag cache lives in `$HOME`, which
+  churns. A source that is missing, half-written or malformed is skipped with the state intact.
+  The loop and the store are single-threaded: a sqlite connection belongs to its creating thread.
+  The loop runs one pass before waiting, so a change made while the service was down is recorded
+  as the gap it is. A pass that had to skip a source re-arms the debounce (capped) instead of
+  waiting for the next unrelated write. A source directory that does not exist yet is retried
+  every 5 s, which also picks up a re-pointed settings symlink.
 - **Extract** (pure functions): source JSON → flat `{"key.sub": value}` of tracked keys. Only
   non-empty objects recurse. Empty `{}`/`[]` and `false`/`null` are kept as values (the flag-watch
   hook learned this the hard way). A non-empty array is one leaf, not one leaf per index: all 24
@@ -40,14 +50,26 @@ systemctl --user status cgw                      # the installed service
 - **Diff** (pure): type-strict, so `0` → `false` is a change; floats compare on their JSON form so
   `NaN` equals itself. Arrays are compared as multisets — a reorder is not a change — but stored in
   the order seen.
-- **Attribution**: flag changes with a new fetch time → `server` plus the Claude Code version.
-  Settings changes → auditd record for the write (pid, exe) when the audit rule is installed;
-  else a matching `/model` or `/effort` command in session transcripts near that time; else
-  `unknown`.
+- **Attribution**: flag changes with a fetch time that moved *forward* → `server` plus the Claude
+  Code version (one readlink of `~/.local/bin/claude` → `.../versions/<v>`; no process spawn).
+  A fetch time going backwards is a restored backup, not a push. Settings changes → auditd record
+  when available (**detection only; record parsing is not implemented**, auditd is not installed
+  here and ADR 0001 leaves the unprivileged read path unsettled); else a `/model` or `/effort`
+  entry in a session transcript within 15 s, matched in either direction because the write and
+  the transcript append race; else `unknown`. Changes first seen by the startup pass keep a real
+  attribution when there is one, and are `startup_gap` otherwise.
+- **Transcripts**: the tree is ~1.1 GB, so only files whose mtime is near the change are opened,
+  starting with their last 64 KB and reading further back only until the match window is covered
+  (cap 4 MB). A fixed tail lost real commands: measured against the real tree, several `/model`
+  entries had more than 64 KB appended within the window. A tail read usually starts mid-line;
+  that fragment is dropped, unless the cut lands exactly on the newline.
 - **Store**: SQLite at `~/.local/share/claude-growthbook-watcher/cgw.db`. Tables: `state` (last
   flat state per source) and `events` (ts, source, key, old, new, cc_version, fetched_at,
   attribution, detail). Diffs only, not full snapshots per write. In `events`, an absent key is
   SQL `NULL` and a `null` value is the text `'null'`; the two must stay distinguishable.
+  `meta` also holds markers written in the same transaction: `seen.<source>` (so a source with no
+  tracked keys is not mistaken for one never seen) and `fetched_ms.<source>` (so the first change
+  after a restart is judged against the real previous fetch time, not called a server push).
   `$CGW_DB` overrides the path (tests use it). Connections come from `sqlite_setup.py`, vendored
   from the Organon `sqlite-connection-setup`; readers open `mode=ro`, so `cgw report` never blocks
   or is blocked by `cgw watch`.

@@ -6,8 +6,8 @@
    user unit, auditd attribution when the rule exists. Also: add `model` to claude-config's
    flag-watch hook.
    - Stage A (done): `extract`, `diff`, `store`.
-   - Stage B (next): `watch` loop, `cli`, startup-gap events, Claude Code version lookup.
-   - Stage C: `cgw report`, `cgw install-unit`, verify on the live service.
+   - Stage B (done): `sources`, `version`, `attribute`, `transcripts`, `watch`, `cli`.
+   - Stage C (next): `cgw report`, `cgw install-unit`, verify on the live service.
 2. **Behavior data**: per-session metrics from `~/.claude/projects/**/*.jsonl` (model, effort,
    tokens, tool calls, turns, compactions, errors), joined to the flag state at session start.
 3. **Inference**: flip clustering, before/after comparisons with sample sizes, flag-string diffs
@@ -28,3 +28,29 @@
   that review: NaN compared on its JSON form, dotted key names escaped, malformed sources raise
   instead of wiping state, connections vendored from the Organon, state rows written only where
   they differ (a no-op commit of 2,095 keys now rewrites 0 rows in 4 ms). 96 tests.
+- 2026-12-10: stage B — collector loop, CLI, attribution. Both ADR 0001 unknowns resolved from the
+  real system: the Claude Code version is the basename of `~/.local/bin/claude`'s symlink target
+  (2.1.341, no process spawn), and auditd is absent (`ausearch` not installed, service inactive),
+  so transcript matching is the live path and audit is detection-only. Found and fixed a real
+  debounce bug: non-matching inotify events (the temp file of Claude Code's own atomic write) fell
+  through and fired a pass mid-burst — three passes per burst instead of one, and in production the
+  flags watch directory is `$HOME`, which churns constantly. Verified on a copy of the real 300 KB
+  `~/.claude.json`: a bool flip, a nested change, `{}` → populated and a list membership addition
+  all recorded in one pass as `server` with cc=2.1.341, while a list reorder and an untracked
+  `numStartups` bump in the same write produced nothing. 168 tests.
+- 2026-12-10: stage B review (reviewer agent) found six bugs, all fixed: `cgw watch` never ran a
+  startup pass, so `startup_gap` was dead code in the service and a change made while it was down
+  was dated as if it had just happened; the fetch-time cache was empty at every process start, so
+  the first flag change after a restart was always labelled a server push (now a `fetched_ms`
+  marker in the store); `if not stored` conflated "never seen" with "no tracked keys", swallowing
+  the first change on a fresh machine (now a `seen` marker); a pass that skipped an unreadable
+  source dropped the burst, which for settings could stay stale indefinitely (now re-armed, with a
+  cap); a source directory missing at startup was skipped silently and never retried; and `cgw
+  --db X watch` silently wrote to the default database, because argparse re-applies subparser
+  defaults. Also: the transcript tail now expands backwards until it covers the match window,
+  after the review measured real `/model` entries buried deeper than 64 KB.
+  The review also showed two of my tests passed under mutation. Both rewritten and mutation-checked
+  — one had been defeated by the kernel coalescing identical inotify events, the other by the churn
+  ending before the loop stopped. Re-verified on a copy of the real file: a down-time change is
+  caught by the startup pass as `startup_gap` with no false server claim, and a genuine push while
+  running is `server`. 180 tests, stable over three runs.
