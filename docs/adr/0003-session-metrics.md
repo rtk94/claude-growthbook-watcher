@@ -1,6 +1,6 @@
 # 0003. Session metrics: per-request facts from transcripts, joined to the flag log by watermark
 
-Date: 2026-12-10 · Status: proposed · Builds on [0001](0001-stack.md), [0002](0002-flattening-and-tracked-keys.md)
+Date: 2026-12-10 · Status: accepted · Builds on [0001](0001-stack.md), [0002](0002-flattening-and-tracked-keys.md)
 
 ## Context
 
@@ -325,13 +325,18 @@ and replaying forward reproduces the current `state` exactly. A session that sta
 shows `before log`. After `systemctl --user restart cgw`, a second run row appears and the
 heartbeat advances. The seeded run's interval agrees with `journalctl --user -u cgw`.
 
-**Stage C — scheduling and request config.** `install-unit` writes `cgw-ingest.service` and
-`cgw-ingest.timer` under the same marker and `--force` rules, `request_configs` is added, and
-`-v` shows the betas.
+**Stage C — scheduling, request config and backup.** `install-unit` writes `cgw-ingest.service`
+and `cgw-ingest.timer` under the same marker and `--force` rules, `request_configs` is added, and
+`-v` shows the betas. `cgw backup <dir>` writes a consistent copy with SQLite's online backup API
+(a plain `cp` of a live WAL database can be torn) to a timestamped file and keeps the newest few;
+a daily `cgw-backup.timer` runs it. The destination defaults to a local directory and is meant to
+be re-pointed off-machine once one is chosen.
 *Verify:* `systemd-analyze verify --user` is clean. The timer fires under systemd with
 `ReadOnlyPaths` in force (inspected as in Phase 1, without writing anything). A session finished
 since the last run appears in `cgw sessions` without a manual ingest. Distinct `config_hash`
 values over the real tree are counted, and their betas differ in the way the survey showed.
+A backup taken while `cgw watch` and `cgw ingest` are running opens cleanly and passes
+`PRAGMA integrity_check`, and rotation keeps exactly the configured number of copies.
 
 ## Files
 
@@ -398,13 +403,15 @@ queries), `watch.py` (run row, heartbeat, `utc_iso`), `cli.py` (`ingest`, `sessi
 - **Cold-cache first scan time is unmeasured.** It is mitigated by the idle I/O class and by
   making the first run a manual `cgw ingest`.
 
-## Open questions for Rich
+## Decisions on the open questions (2026-12-10)
 
-1. Should task notifications (`origin.kind = task-notification`) count as turns, or stay a
-   separate `notifications` count as proposed?
-2. Request config capture (betas, `max_tokens`, thinking mode) in Phase 2 stage C, as proposed,
-   or deferred to Phase 3?
-3. Is a 15-minute timer right, or do you want `cgw sessions` fresher than that, which would mean
-   ingesting from inside `cgw watch`?
-4. Should the database be backed up, now that it will be the only copy of metrics for deleted
-   transcripts?
+1. **Task notifications stay a separate `notifications` count**, not turns. A turn measures what
+   the user asked for; notifications depend on whether background tasks ran, which would
+   confound comparisons across flag states. Both are stored as marks, so Phase 3 can still sum them.
+2. **Request config is captured in Phase 2, stage C.** Transcripts are deleted after about 30
+   days, so config not captured now is lost for good, and the beta set is the most direct trace a
+   flag leaves.
+3. **The 15-minute ingest timer stands.** Nothing needs fresher data, and the 30-day retention
+   leaves ample slack.
+4. **The database is backed up** (`cgw backup`, stage C). The destination is still open; it starts
+   as a local directory.
