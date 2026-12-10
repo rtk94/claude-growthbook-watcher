@@ -2,7 +2,7 @@
 
 ## Phases
 
-1. **Collector** (done, running as a service): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
+1. **Collector** (done, running as a service, real changes observed): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
    user unit, auditd attribution when the rule exists. Also: add `model` to claude-config's
    flag-watch hook.
    - Stage A (done): `extract`, `diff`, `store`.
@@ -93,3 +93,9 @@
 - 2026-12-10: cleanup — a stray `cgw.service` written into the real `~/.config/systemd/user/` by
   the pre-fix `unit_path()` bug (`ExecStart=/x/cgw`, a pytest temp path in `ReadOnlyPaths`) was
   found and replaced by the real unit. It had never been enabled, so it never ran.
+- 2026-12-10: first real changes observed under systemd, closing the stage C gap. At 01:26 a
+  server push changed 132 flag keys (added, removed and flipped, including a nested
+  `tengu_wobbly_petal.sdkHosts`), all attributed `server` with the advanced fetch time and
+  cc=2.1.341, logged as one pass. At 01:31 a `/model` switch (`claude-opus-5` -> `opus`) was
+  recorded as `command`, matched to its transcript entry 1.09 s before the write. Both seen via
+  `cgw report -v` and the journal; the service ran untouched throughout.
