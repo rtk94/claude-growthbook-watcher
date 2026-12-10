@@ -123,3 +123,11 @@
   `cgw watch` writes a run row and advances its heartbeat, transcripts are byte-identical. Not yet
   observed: the heartbeat under systemd, which needs the merge and the deploy order in
   `CLAUDE.local.md`.
+- 2026-12-10: GitHub became the main repository; the private forge keeps the pre-release history
+  as an archive. Phase 2 stages A and B were replayed onto GitHub's history, merged as #10 and
+  deployed: the service upgraded the live database to schema v3 on restart, the heartbeat advanced
+  under systemd, and the first live ingest read 330 files in 7 s. `scripts/publish.sh` is replaced
+  by `scripts/leak_scan.py`, run on every PR in CI (generic patterns) and by an opt-in pre-push
+  hook with private literals. Its first full-history run found that merge commits made through
+  GitHub's web and API carry the account's email as author (#8, #9, #10), which the export had
+  never been exposed to.

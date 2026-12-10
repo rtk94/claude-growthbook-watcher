@@ -19,6 +19,7 @@ uv run cgw sessions [-v] [--since 24h] [--project G] [--model G]  # per-session 
 uv run cgw install-unit                          # write the systemd user unit (does not enable it)
 uv tool install --force --python 3.13 git+file://$PWD@main   # what the service runs; redo after merges
 uv run pytest -q                                 # test
+python3 scripts/leak_scan.py -- HEAD --not origin/main   # what a push would leak
 uv run ruff check . && uv run ruff format --check .   # lint
 systemctl --user status cgw                      # the installed service
 ```
