@@ -14,6 +14,7 @@ uv run cgw watch                                 # run the collector in the fore
 uv run cgw watch --once                          # one pass, print what changed, exit
 uv run cgw report                                # change timeline
 uv run cgw report -v --key 'flags.*' --since 24h # filtered, with attribution detail
+uv run cgw ingest [--full]                       # transcripts -> requests/tool_calls/marks (incremental)
 uv run cgw install-unit                          # write the systemd user unit (does not enable it)
 uv tool install --force --python 3.13 git+file://$PWD@main   # what the service runs; redo after merges
 uv run pytest -q                                 # test
@@ -94,7 +95,21 @@ systemctl --user status cgw                      # the installed service
   refusing the live database.
   `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME`; the other way round, every
   test that passed a temporary directory wrote into the real unit directory.
-- Later stages: per-session metrics from transcripts, flag-string diffs between Claude Code
+- **Session metrics** (`cgw ingest`, ADR 0003 stage A; schema v2): `records.py` (pure, one parsed
+  transcript record → facts: ids, counts, names, enum codes only, never text), `times.py`
+  (`utc_iso`, the one stored timestamp form), `ingest.py` (walk `~/.claude/projects/**/*.jsonl`,
+  `rb` only; per-file byte offset after the last newline; chunked `BEGIN IMMEDIATE` writes with the
+  offset in the same transaction; `flock` on `<db>.ingest.lock`; a deleted file is only marked
+  `missing_since`). `Store.write_facts` upserts by natural key (`message.id`, `tool_use.id`, record
+  `uuid`): the earliest `ts` wins, then the smaller session id, so file order never matters.
+  Tables `sessions`, `requests`, `tool_calls`, `tool_results`, `marks`, `transcript_files`,
+  `collector_runs` (unused until stage B); no views yet. User text that Claude Code injects
+  (`local-command-stdout`, `system-reminder`, `wake`, ... a fixed list) is a mark of kind
+  `injected`, not a `prompt` (ADR 0003 amendment). `cgw ingest` prints `ties` and `moved` (copies
+  of one fact in several sessions); a missing projects directory is an error (exit 1), never "all
+  files deleted". An interrupted file stores NULL
+  size/mtime so the next run resumes instead of skipping it.
+- Later stages: flag join and `cgw sessions` (ADR 0003 B/C), flag-string diffs between Claude Code
   binaries, flip clustering and before/after comparisons. See `docs/STATUS.md`.
 
 ## Non-negotiables

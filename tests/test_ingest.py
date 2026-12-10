@@ -6,11 +6,11 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import threading
 
 import pytest
-from claude_growthbook_watcher.ingest import IngestAlreadyRunning, run_ingest
 from synthetic import (
     SECRET,
     assistant,
@@ -23,6 +23,11 @@ from synthetic import (
     write_transcript,
 )
 
+from claude_growthbook_watcher.ingest import (
+    IngestAlreadyRunning,
+    ProjectsDirNotFound,
+    run_ingest,
+)
 from claude_growthbook_watcher.store import Store
 
 # ADR reading: run_ingest(projects_dir, db_path, *, full=False, chunk_rows=2000) -> IngestStats
@@ -89,6 +94,7 @@ class TestFirstRun:
 
     def test_project_is_the_directory_of_the_file_named_after_the_session(self, tree, db):
         session_one(tree)
+        ingest(tree, db)
         assert q(db, "SELECT project FROM sessions WHERE session_id='sess-a'") == [
             {"project": "-home-user-proj"}
         ]
@@ -101,6 +107,7 @@ class TestFirstRun:
             assistant(msg="sub1", agent="ag1", ts=T.format(5)),
             user("sub prompt", isSidechain=True, agentId="ag1"),
         )
+        ingest(tree, db)
         assert q(db, "SELECT session_id, agent_id FROM requests") == [
             {"session_id": "sess-a", "agent_id": "ag1"}
         ]
@@ -120,10 +127,6 @@ class TestFirstRun:
         session_one(tree)
         (tree / "projects" / "-home-user-proj" / "notes.txt").write_text("m1")
         assert ingest(tree, db).files_seen == 1
-
-    def test_missing_projects_directory_is_an_empty_run(self, tree, db):
-        stats = ingest(tree, db)
-        assert stats.files_seen == 0 and stats.rows_written == 0
 
     def test_cost_state_and_derived_from_fill_the_session_row(self, tree, db):
         write_transcript(
@@ -294,6 +297,35 @@ class TestIncremental:
         assert "m9" in [r["message_id"] for r in q(db, "SELECT message_id FROM requests")]
         assert len(q(db, "SELECT * FROM requests WHERE message_id='m1'")) == 1
 
+    def test_larger_replacement_with_a_new_inode_is_reread_from_zero(self, tree, db):
+        # The size < offset guard alone cannot catch this: only the inode tells the files apart.
+        path = session_one(tree)
+        ingest(tree, db)
+        old_offset = q(db, "SELECT offset FROM transcript_files")[0]["offset"]
+        new = path.with_suffix(".new")
+        new.write_text(
+            lines(assistant(msg="m9", ts=T.format(20)))
+            + lines(*[assistant(msg=f"pad{i}", ts=T.format(21)) for i in range(10)])
+        )
+        os.replace(new, path)  # write-to-temp + rename: a new inode
+        assert path.stat().st_size > old_offset
+        ingest(tree, db)
+        ids = [r["message_id"] for r in q(db, "SELECT message_id FROM requests")]
+        assert "m9" in ids and "pad9" in ids
+
+    def test_a_file_that_reappears_unchanged_is_no_longer_missing(self, tree, db):
+        path = session_one(tree)
+        ingest(tree, db)
+        stash = path.rename(path.with_suffix(".away"))
+        ingest(tree, db)
+        assert q(db, "SELECT missing_since IS NOT NULL AS gone FROM transcript_files") == [
+            {"gone": 1}
+        ]
+        stash.rename(path)  # same inode, size and mtime
+        stats = ingest(tree, db)
+        assert q(db, "SELECT missing_since FROM transcript_files") == [{"missing_since": None}]
+        assert stats.rows_written == 0
+
     def test_shrunk_file_resets_the_offset(self, tree, db):
         path = session_one(tree)
         ingest(tree, db)
@@ -329,6 +361,149 @@ class TestIncremental:
         os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns))  # no change
         ingest(tree, db)
         assert not [p for p in opened if p.endswith("sess-a.jsonl")]
+
+
+class TestProjectsDir:
+    def test_missing_directory_raises_and_creates_nothing(self, tree, db):
+        with pytest.raises(ProjectsDirNotFound):
+            ingest(tree, db)
+        assert not db.exists()
+
+    def test_a_vanished_tree_does_not_mark_known_files_missing(self, tree, db):
+        session_one(tree)
+        ingest(tree, db)
+        shutil.rmtree(tree / "projects")
+        with pytest.raises(ProjectsDirNotFound):
+            ingest(tree, db)
+        assert q(db, "SELECT missing_since FROM transcript_files") == [{"missing_since": None}]
+
+    def test_a_file_where_the_directory_should_be_raises(self, tree, db):
+        tree.mkdir()
+        (tree / "projects").write_text("not a directory")
+        with pytest.raises(ProjectsDirNotFound):
+            ingest(tree, db)
+
+    def test_an_unlistable_directory_raises(self, tree, db):
+        session_one(tree)
+        (tree / "projects").chmod(0)
+        try:
+            if os.access(tree / "projects", os.R_OK):
+                pytest.skip("permissions are not enforced for this user")
+            with pytest.raises(ProjectsDirNotFound):
+                ingest(tree, db)
+        finally:
+            (tree / "projects").chmod(0o755)
+
+
+class TestTiesAndMoves:
+    """Same key, same ts, different session: the smaller session id wins, in either order."""
+
+    def tied_pair(self, tree):
+        for sid, err in (("sess-a", True), ("sess-b", False)):
+            write_transcript(
+                tree,
+                sid,
+                assistant(msg="m1", session=sid, ts=T.format(0), uuid="same-u"),
+                assistant(
+                    msg=f"call-{sid}",
+                    session=sid,
+                    ts=T.format(1),
+                    block=tool_use("t1", "Bash"),
+                ),
+                tool_result("t1", is_error=err, session=sid, ts=T.format(2)),
+                user("hi", session=sid, ts=T.format(3), uuid="p1"),
+            )
+
+    def dump(self, db):
+        return {
+            "requests": q(db, "SELECT message_id, session_id, ts FROM requests ORDER BY 1"),
+            "tool_calls": q(db, "SELECT tool_use_id, session_id, message_id FROM tool_calls"),
+            "tool_results": q(db, "SELECT * FROM tool_results"),
+            "marks": q(db, "SELECT uuid, session_id FROM marks"),
+        }
+
+    def run_in_order(self, tree, db, tmp_path, first):
+        self.tied_pair(tree)
+        second = "sess-b" if first == "sess-a" else "sess-a"
+        held = tree / "projects" / "-home-user-proj" / f"{second}.jsonl"
+        stash = held.rename(tmp_path / "stash.jsonl")
+        first_stats = ingest(tree, db)
+        stash.rename(held)
+        return first_stats, ingest(tree, db)
+
+    @pytest.mark.parametrize("first", ["sess-a", "sess-b"])
+    def test_stored_rows_do_not_depend_on_ingest_order(self, tree, db, tmp_path, first):
+        self.run_in_order(tree, db, tmp_path, first)
+        got = self.dump(db)
+        assert got["requests"][0]["session_id"] == "sess-a"
+        assert got["tool_calls"][0]["session_id"] == "sess-a"
+        assert got["marks"] == [{"uuid": "p1", "session_id": "sess-a"}]
+        # tool_results carry no session id; on equal ts the error outcome wins, whatever the order
+        assert got["tool_results"][0]["is_error"] == 1
+
+    def test_both_orders_store_identical_rows(self, tree, db, tmp_path):
+        self.run_in_order(tree, db, tmp_path, "sess-a")
+        a_first = self.dump(db)
+        shutil.rmtree(tree)
+        self.run_in_order(tree, tmp_path / "b.db", tmp_path, "sess-b")
+        assert self.dump(tmp_path / "b.db") == a_first
+
+    def test_ties_are_counted_when_the_smaller_session_arrives_first(self, tree, db, tmp_path):
+        _, second = self.run_in_order(tree, db, tmp_path, "sess-a")
+        assert second.ties == 4  # request m1, tool_call t1, tool_result t1, mark p1
+        assert second.moved == 0
+
+    def test_a_tie_won_by_the_later_arrival_is_a_move(self, tree, db, tmp_path):
+        _, second = self.run_in_order(tree, db, tmp_path, "sess-b")
+        assert second.ties == 4
+        assert second.moved == 3  # tool_results have no session id to move
+
+    def test_an_earlier_copy_arriving_later_is_a_move_not_a_tie(self, tree, db):
+        write_transcript(tree, "sess-b", assistant(msg="m1", session="sess-b", ts=T.format(30)))
+        first = ingest(tree, db)
+        write_transcript(tree, "sess-a", assistant(msg="m1", session="sess-a", ts=T.format(0)))
+        second = ingest(tree, db)
+        assert (first.ties, first.moved) == (0, 0)
+        assert (second.ties, second.moved) == (0, 1)
+        assert q(db, "SELECT session_id FROM requests") == [{"session_id": "sess-a"}]
+
+    def test_distinct_sessions_with_distinct_ts_are_neither(self, tree, db):
+        write_transcript(tree, "sess-a", assistant(msg="m1", session="sess-a", ts=T.format(0)))
+        write_transcript(tree, "sess-b", assistant(msg="m1", session="sess-b", ts=T.format(5)))
+        stats = ingest(tree, db)
+        assert (stats.ties, stats.moved) == (0, 0)
+
+
+class TestSessionColumns:
+    def test_durations_and_entrypoint_reach_the_sessions_row(self, tree, db):
+        write_transcript(
+            tree,
+            "sess-a",
+            assistant(msg="m1", entrypoint="cli"),
+            {
+                "type": "cost-state",
+                "sessionId": "sess-a",
+                "totalAPIDuration": 4000,
+                "totalToolDuration": 250,
+            },
+        )
+        ingest(tree, db)
+        assert q(db, "SELECT entrypoint, api_duration_ms, tool_duration_ms FROM sessions") == [
+            {"entrypoint": "cli", "api_duration_ms": 4000, "tool_duration_ms": 250}
+        ]
+
+    def test_first_entrypoint_wins_within_a_file_and_across_runs(self, tree, db):
+        path = write_transcript(
+            tree,
+            "sess-a",
+            assistant(msg="m1", entrypoint="cli"),
+            assistant(msg="m2", entrypoint="sdk-cli", ts=T.format(1)),
+        )
+        ingest(tree, db)
+        with path.open("a") as fh:
+            fh.write(lines(assistant(msg="m3", entrypoint="vscode", ts=T.format(2))))
+        ingest(tree, db)
+        assert q(db, "SELECT entrypoint FROM sessions") == [{"entrypoint": "cli"}]
 
 
 class TestChunking:
@@ -562,6 +737,54 @@ class TestPrivacy:
         conn.close()
         assert SECRET not in dump
         assert "/home/user" not in dump.replace("-home-user-proj", "")  # cwd never stored
+
+    # The allow-lists only matter for text that fails them, so plant text with spaces and
+    # punctuation in each field the parser does read (a hyphenated token would pass an enum check).
+    FREE = f"{SECRET} with spaces; and punctuation!"
+
+    @pytest.mark.parametrize(
+        "record",
+        [
+            assistant(msg="m1", stop_reason=FREE),
+            assistant(msg="m1", effort=FREE),
+            assistant(msg="m1", perTurnEffort=FREE),
+            assistant(msg="m1", entrypoint=FREE),
+            assistant(msg="m1", model="<synthetic>", isApiErrorMessage=True, apiErrorType=FREE),
+            system("compact_boundary", compactMetadata={"trigger": FREE, "preTokens": 1}),
+            {
+                "type": "derived-from",
+                "sessions": [{"id": "sess-parent", "via": FREE}],
+            },
+            user(f"<command-name>/model {FREE}</command-name>"),
+            user(f"<command-name>{FREE}</command-name>"),
+            assistant(msg="m" + "x" * 300 + FREE),
+            assistant(msg="m1", uuid="u" * 300 + FREE, requestRef=FREE + "r" * 300),
+            assistant(msg="m1", block=tool_use("t" * 300 + FREE, "Read")),
+            assistant(msg="m1", block=tool_use("t1", "n" * 300 + FREE)),
+        ],
+        ids=[
+            "stop_reason",
+            "effort",
+            "perTurnEffort",
+            "entrypoint",
+            "apiErrorType",
+            "compact-trigger",
+            "derived-via",
+            "command-name-with-args",
+            "command-name-free-text",
+            "long-message-id",
+            "long-uuid-and-ref",
+            "long-tool-use-id",
+            "long-tool-name",
+        ],
+    )
+    def test_free_text_in_a_field_the_parser_reads_is_not_stored(self, tree, db, record):
+        write_transcript(tree, "sess-a", record)
+        ingest(tree, db)
+        conn = sqlite3.connect(db)
+        dump = "\n".join(conn.iterdump())
+        conn.close()
+        assert SECRET not in dump
 
     def test_command_name_is_kept_but_not_its_arguments(self, tree, db):
         write_transcript(

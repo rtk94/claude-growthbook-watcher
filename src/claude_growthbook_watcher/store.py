@@ -9,17 +9,22 @@ import os
 import sqlite3
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
 from .diff import MISSING, Change
+from .records import Facts
 from .sqlite_setup import connect_reader, connect_writer, write
+from .times import utc_iso
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
-# One statement per entry, executed inside the migration transaction. Not executescript():
-# pysqlite commits any open transaction before running a script, which would silently end it.
-_SCHEMA = (
+# One tuple of statements per schema version, all above the version found run inside one
+# transaction. Not executescript(): pysqlite commits any open transaction before running a script,
+# which would silently end it. Version 2 only adds tables and indexes, so a still-running version-1
+# build keeps working against a migrated database.
+_V1 = (
     """
     CREATE TABLE IF NOT EXISTS meta (
         key   TEXT PRIMARY KEY,
@@ -52,6 +57,160 @@ _SCHEMA = (
     "CREATE INDEX IF NOT EXISTS events_ts  ON events (ts)",
     "CREATE INDEX IF NOT EXISTS events_key ON events (key)",
 )
+
+_V2 = (
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY, project TEXT, entrypoint TEXT,
+        derived_from TEXT, derived_via TEXT,
+        cost_usd REAL, lines_added INTEGER, lines_removed INTEGER,
+        api_duration_ms INTEGER, tool_duration_ms INTEGER
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS requests (
+        message_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent_id TEXT, ts TEXT NOT NULL,
+        model TEXT NOT NULL, requested_model TEXT, effort TEXT, per_turn_effort TEXT,
+        cc_version TEXT, stop_reason TEXT,
+        input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER,
+        cache_write_tokens INTEGER, cache_write_1h_tokens INTEGER, thinking_tokens INTEGER,
+        web_searches INTEGER, web_fetches INTEGER, thinking_ms INTEGER, request_ref TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS requests_session ON requests (session_id, ts)",
+    "CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts)",
+    """
+    CREATE TABLE IF NOT EXISTS tool_calls (
+        tool_use_id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        agent_id TEXT, ts TEXT NOT NULL, name TEXT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS tool_calls_session ON tool_calls (session_id)",
+    """
+    CREATE TABLE IF NOT EXISTS tool_results (
+        tool_use_id TEXT PRIMARY KEY, ts TEXT NOT NULL, is_error INTEGER
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS marks (
+        uuid TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent_id TEXT, ts TEXT NOT NULL,
+        kind TEXT NOT NULL, data_json TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS marks_session ON marks (session_id, kind)",
+    """
+    CREATE TABLE IF NOT EXISTS transcript_files (
+        path TEXT PRIMARY KEY, dev INTEGER, inode INTEGER, size INTEGER, mtime_ns INTEGER,
+        offset INTEGER NOT NULL DEFAULT 0, ingested_at TEXT, missing_since TEXT
+    ) WITHOUT ROWID
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS collector_runs (
+        id INTEGER PRIMARY KEY, started_at TEXT NOT NULL, alive_at TEXT NOT NULL,
+        startup_flag_events INTEGER, reconstructed INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+)
+
+_MIGRATIONS = (_V1, _V2)
+
+# Ownership upserts (ADR 0003 section 2): the stored row is replaced, whole, only by a copy with a
+# strictly earlier ts, or the same ts and a smaller session id. Order-independent and idempotent.
+_REQUEST_COLUMNS = (
+    "message_id", "session_id", "agent_id", "ts", "model", "requested_model", "effort",
+    "per_turn_effort", "cc_version", "stop_reason", "input_tokens", "output_tokens",
+    "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens", "thinking_tokens",
+    "web_searches", "web_fetches", "thinking_ms", "request_ref",
+)  # fmt: skip
+_TOOL_CALL_COLUMNS = ("tool_use_id", "message_id", "session_id", "agent_id", "ts", "name")
+_MARK_COLUMNS = ("uuid", "session_id", "agent_id", "ts", "kind", "data_json")
+_RESULT_COLUMNS = ("tool_use_id", "ts", "is_error")
+_SESSION_COLUMNS = (
+    "session_id", "project", "entrypoint", "derived_from", "derived_via", "cost_usd",
+    "lines_added", "lines_removed", "api_duration_ms", "tool_duration_ms",
+)  # fmt: skip
+# Columns a row of that table must carry; the rest default to NULL.
+_REQUIRED = {
+    "requests": ("message_id", "session_id", "ts", "model"),
+    "tool_calls": ("tool_use_id", "message_id", "session_id", "ts", "name"),
+    "marks": ("uuid", "session_id", "ts", "kind"),
+    "tool_results": ("tool_use_id", "ts"),
+}
+_EARLIER_WITH_SESSION = (
+    "excluded.ts < {t}.ts OR (excluded.ts = {t}.ts AND excluded.session_id < {t}.session_id)"
+)
+# tool_results carry no session id, so a tie on ts is settled by outcome: an error beats a success
+# beats an unknown. Arbitrary, but identical whichever copy arrives first.
+_EARLIER_WITH_OUTCOME = (
+    "excluded.ts < {t}.ts OR (excluded.ts = {t}.ts "
+    "AND COALESCE(excluded.is_error, -1) > COALESCE({t}.is_error, -1))"
+)
+
+
+def _ownership_upsert(table: str, columns: tuple[str, ...], key: str, rule: str) -> str:
+    updates = ", ".join(f"{c} = excluded.{c}" for c in columns if c != key)
+    return (
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))}) "
+        f"ON CONFLICT ({key}) DO UPDATE SET {updates} WHERE {rule.format(t=table)}"
+    )
+
+
+_UPSERTS = {
+    "requests": _ownership_upsert(
+        "requests", _REQUEST_COLUMNS, "message_id", _EARLIER_WITH_SESSION
+    ),
+    "tool_calls": _ownership_upsert(
+        "tool_calls", _TOOL_CALL_COLUMNS, "tool_use_id", _EARLIER_WITH_SESSION
+    ),
+    "marks": _ownership_upsert("marks", _MARK_COLUMNS, "uuid", _EARLIER_WITH_SESSION),
+    "tool_results": _ownership_upsert(
+        "tool_results", _RESULT_COLUMNS, "tool_use_id", _EARLIER_WITH_OUTCOME
+    ),
+}
+
+# Columns where the first value seen is kept (the entrypoint a session started with).
+_FIRST_WINS = frozenset({"entrypoint"})
+
+# Session facts arrive in pieces (project from the path, cost from cost-state, ancestry from
+# derived-from), so a NULL never overwrites; a changed value does, and an equal one is not a write.
+_SESSION_UPSERT = (
+    f"INSERT INTO sessions ({', '.join(_SESSION_COLUMNS)}) "
+    f"VALUES ({', '.join('?' * len(_SESSION_COLUMNS))}) ON CONFLICT (session_id) DO UPDATE SET "
+    + ", ".join(
+        f"{c} = COALESCE(sessions.{c}, excluded.{c})"
+        if c in _FIRST_WINS
+        else f"{c} = COALESCE(excluded.{c}, sessions.{c})"
+        for c in _SESSION_COLUMNS[1:]
+    )
+    + " WHERE "
+    + " OR ".join(
+        f"(excluded.{c} IS NOT NULL AND sessions.{c} IS NULL)"
+        if c in _FIRST_WINS
+        else f"(excluded.{c} IS NOT NULL AND excluded.{c} IS NOT sessions.{c})"
+        for c in _SESSION_COLUMNS[1:]
+    )
+)
+
+_FILE_COLUMNS = ("path", "dev", "inode", "size", "mtime_ns", "offset")
+_FILE_UPSERT = (
+    "INSERT INTO transcript_files (path, dev, inode, size, mtime_ns, offset, ingested_at,"
+    " missing_since) VALUES (?, ?, ?, ?, ?, ?, ?, NULL) ON CONFLICT (path) DO UPDATE SET "
+    "dev = excluded.dev, inode = excluded.inode, size = excluded.size, "
+    "mtime_ns = excluded.mtime_ns, offset = excluded.offset, "
+    "ingested_at = excluded.ingested_at, missing_since = NULL"
+)
+
+
+@dataclass
+class WriteTally:
+    """Copies of one fact that collided during writes (ADR 0003 stage A verify).
+
+    ``ties``: same key and ts as the stored row, but another session id (outcome). ``moved``: the
+    stored row's session id changed because an earlier copy, or a tie's smaller id, arrived.
+    """
+
+    ties: int = 0
+    moved: int = 0
 
 
 @dataclass(frozen=True)
@@ -87,6 +246,7 @@ class Store:
     def __init__(self, path: Path | str, *, read_only: bool = False) -> None:
         self.path = Path(path)
         self.read_only = read_only
+        self.tally = WriteTally()  # running totals over this connection's write_facts calls
         self._conn = connect_reader(self.path) if read_only else connect_writer(self.path)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -206,6 +366,58 @@ class Store:
             params.append(limit)
         return [_as_event(row) for row in self._conn.execute(sql, params)]
 
+    def write_facts(self, facts: Facts, file_state: dict[str, Any] | None = None) -> int:
+        """Upsert ``facts`` and, in the same transaction, the file's ``transcript_files`` row.
+
+        One transaction, so a crash can never advance a file's offset past facts that were not
+        written. Returns the rows inserted or changed (a re-read of identical facts is 0).
+        Collisions between copies accumulate in ``self.tally``.
+        """
+        changed = 0
+        with write(self._conn) as conn:
+            for table, rows, columns in (
+                ("requests", facts.requests, _REQUEST_COLUMNS),
+                ("tool_calls", facts.tool_calls, _TOOL_CALL_COLUMNS),
+                ("tool_results", facts.tool_results, _RESULT_COLUMNS),
+                ("marks", facts.marks, _MARK_COLUMNS),
+            ):
+                for row in rows:
+                    for column in _REQUIRED[table]:
+                        if row.get(column) is None:
+                            raise KeyError(f"{table} fact lacks {column}")
+                    before = conn.execute(_COLLISION_PROBES[table], (row[_KEYS[table]],)).fetchone()
+                    written = max(conn.execute(_UPSERTS[table], _values(row, columns)).rowcount, 0)
+                    changed += written
+                    if before is not None:
+                        _tally(table, before, row, written, self.tally)
+            for row in facts.sessions:
+                changed += max(
+                    conn.execute(_SESSION_UPSERT, _values(row, _SESSION_COLUMNS)).rowcount, 0
+                )
+            if file_state is not None:
+                conn.execute(
+                    _FILE_UPSERT,
+                    (*_values(file_state, _FILE_COLUMNS), utc_iso(datetime.now(UTC))),
+                )
+        return changed
+
+    def transcript_files(self) -> dict[str, dict[str, Any]]:
+        """Every tracked transcript file, by path."""
+        rows = self._conn.execute("SELECT * FROM transcript_files").fetchall()
+        return {row["path"]: dict(row) for row in rows}
+
+    def mark_files_missing(self, paths: Sequence[str]) -> None:
+        """Note that these files are gone; their facts are kept (the database outlives cleanup)."""
+        if not paths:
+            return
+        now = utc_iso(datetime.now(UTC))
+        with write(self._conn) as conn:
+            conn.executemany(
+                "UPDATE transcript_files SET missing_since = ? "
+                "WHERE path = ? AND missing_since IS NULL",
+                [(now, path) for path in paths],
+            )
+
     def _migrate(self) -> None:
         # Opening an already-current database must not take the write lock: otherwise every
         # `cgw report` would queue behind, or time out against, a `cgw watch` commit.
@@ -218,10 +430,14 @@ class Store:
             if found == SCHEMA_VERSION:
                 return
         with write(self._conn):
-            for statement in _SCHEMA:
-                self._conn.execute(statement)
+            for statement in _V1:
+                self._conn.execute(statement)  # idempotent; also makes `meta` readable
             found = self.schema_version()
             self._check_version(found)
+            for version, statements in enumerate(_MIGRATIONS, start=1):
+                if version > found:
+                    for statement in statements:
+                        self._conn.execute(statement)
             if found != SCHEMA_VERSION:
                 self._conn.execute(
                     "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
@@ -299,6 +515,35 @@ class Store:
                 if stored.get(key) != value_json
             ],
         )
+
+
+_KEYS = {
+    "requests": "message_id",
+    "tool_calls": "tool_use_id",
+    "marks": "uuid",
+    "tool_results": "tool_use_id",
+}
+_COLLISION_PROBES = {
+    "requests": "SELECT ts, session_id FROM requests WHERE message_id = ?",
+    "tool_calls": "SELECT ts, session_id FROM tool_calls WHERE tool_use_id = ?",
+    "marks": "SELECT ts, session_id FROM marks WHERE uuid = ?",
+    "tool_results": "SELECT ts, is_error FROM tool_results WHERE tool_use_id = ?",
+}
+
+
+def _tally(table: str, stored: sqlite3.Row, row: dict, written: int, tally: WriteTally) -> None:
+    if table == "tool_results":
+        # No session id here: a tie is the same ts with a different outcome.
+        tally.ties += stored["ts"] == row["ts"] and stored["is_error"] != row.get("is_error")
+        return
+    if stored["session_id"] == row["session_id"]:
+        return
+    tally.ties += stored["ts"] == row["ts"]
+    tally.moved += bool(written)
+
+
+def _values(row: dict[str, Any], columns: Sequence[str]) -> list[Any]:
+    return [row.get(column) for column in columns]
 
 
 def _encode(value: Any) -> str | None:

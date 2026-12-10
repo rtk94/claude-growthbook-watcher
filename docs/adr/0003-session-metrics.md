@@ -249,7 +249,7 @@ CREATE TABLE tool_results (tool_use_id TEXT PRIMARY KEY, ts TEXT NOT NULL, is_er
 CREATE TABLE marks (
     uuid TEXT PRIMARY KEY, session_id TEXT NOT NULL, agent_id TEXT, ts TEXT NOT NULL,
     kind TEXT NOT NULL,                -- prompt|notification|command|compaction|api_error|
-                                       -- api_retry|refusal_fallback|turn_end
+                                       -- api_retry|refusal_fallback|turn_end|injected
     data_json TEXT                     -- numbers and enum strings only, see Privacy
 );
 CREATE INDEX marks_session ON marks (session_id, kind);
@@ -415,3 +415,39 @@ queries), `watch.py` (run row, heartbeat, `utc_iso`), `cli.py` (`ingest`, `sessi
    leaves ample slack.
 4. **The database is backed up** (`cgw backup`, stage C). The destination is still open; it starts
    as a local directory.
+
+## Amendment (2026-12-10): injected text is not a prompt
+
+Stage A classed every non-`<command-` user text as a prompt. Measured against the real tree, the
+records so classed began with: plain text 1130, `local-command-stdout` 77, `wake` 56,
+`pasted_content` 33, `system-reminder` 10, `bash-input` 8, `ci-monitor-event` 2,
+`launch-selected-element` 1, and image-only content 3. The tagged ones are text Claude Code
+injects, not something the user asked for, so they inflated `prompts`.
+
+Rule: a user record whose first non-space text (the string content, or the first text block of a
+list) opens one of `local-command-stdout`, `local-command-caveat`, `local-command-stderr`,
+`system-reminder`, `wake`, `bash-input`, `bash-stdout`, `bash-stderr`, `ci-monitor-event` is not a
+prompt. It becomes a mark of kind `injected` with `data_json` `{"tag": "<name>"}`, the name taken
+from that fixed list and never from the record. Everything else stays a prompt, including
+`pasted_content` (the user pasted it), `launch-selected-element`, unknown tags and image-only
+content. The `prompts` metric is therefore the `prompt` marks only; `injected` marks are kept so the
+exclusion stays visible and countable.
+
+Also added in stage A review: `sessions.api_duration_ms` and `tool_duration_ms` from `cost-state`
+`totalAPIDuration` / `totalToolDuration` (milliseconds assumed, unverified), and
+`sessions.entrypoint` (first value seen wins). `cgw ingest` reports `ties` (same key and ts, another
+session id) and `moved` (a stored row's session id changed because another copy won); a tie on ts
+is settled by the smaller session id, and for `tool_results`, which carry no session id, by outcome
+(error over success over unknown).
+
+### Known limitation: which session a tied copy belongs to (2026-12-10)
+
+Measured on the real tree after stage A: 203 request ids exist in two or more sessions with the
+*same* earliest timestamp (588 tied rows across all tables, about 1%). The stage A rule, smaller
+`session_id` wins, is order-independent but arbitrary: it picks the session that started first in
+only 86 of the 203 cases, so the rest are credited to a successor session that copied them.
+Per-request analysis is unaffected (a copy has the original's timestamp, so the same flag
+watermark); per-session totals are off by about 1%. Planned for stage B: keep the tied
+alternatives in a small side table and resolve them after each ingest in favour of the session
+whose earliest record is earliest, which stays order-independent because it runs once all copies
+are in.

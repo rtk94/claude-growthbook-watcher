@@ -1,6 +1,7 @@
 """`cgw ingest`."""
 
 import fcntl
+import shutil
 import sqlite3
 
 import pytest
@@ -76,3 +77,22 @@ def test_ingest_appears_in_help(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
     assert "ingest" in capsys.readouterr().out
+
+
+def test_summary_line_reports_ties_and_moves(env, capsys):
+    home, _ = env
+    for sid in ("sess-x", "sess-y"):  # the same request, same ts, in two sessions: a tie
+        write_transcript(
+            home / ".claude", sid, assistant(msg="tied", session=sid, ts="2026-12-10T10:05:00Z")
+        )
+    assert main(["ingest"]) == 0
+    out = capsys.readouterr().out
+    assert "1 ties" in out and "0 moved" in out
+
+
+def test_missing_projects_directory_exits_one_with_the_path(env, capsys):
+    home, db = env
+    shutil.rmtree(home / ".claude" / "projects")
+    assert main(["ingest"]) == 1
+    err = capsys.readouterr().err
+    assert f"projects directory not found: {home / '.claude' / 'projects'}" in err

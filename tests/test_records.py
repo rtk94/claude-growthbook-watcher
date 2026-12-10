@@ -3,8 +3,9 @@
 import json
 
 import pytest
-from claude_growthbook_watcher.records import Facts, facts_from_record
 from synthetic import SECRET, USAGE, assistant, system, tool_result, tool_use, user
+
+from claude_growthbook_watcher.records import Facts, facts_from_record
 
 # ADR reading: facts_from_record(record, *, file_session_id=None) -> Facts. Facts has list-of-dict
 # attributes `requests`, `tool_calls`, `tool_results`, `marks`, `sessions` (dict keys are the
@@ -187,6 +188,53 @@ class TestUserTurns:
         assert "/model" in mark["data_json"]
         assert SECRET not in mark["data_json"]
 
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            "local-command-stdout",
+            "local-command-caveat",
+            "local-command-stderr",
+            "system-reminder",
+            "wake",
+            "bash-input",
+            "bash-stdout",
+            "bash-stderr",
+            "ci-monitor-event",
+        ],
+    )
+    def test_injected_text_is_an_injected_mark_not_a_prompt(self, tag):
+        mark = only(facts_from_record(user(f"  \n<{tag}>{SECRET}</{tag}>", uuid="i1")).marks)
+        assert mark["kind"] == "injected"
+        assert json.loads(mark["data_json"]) == {"tag": tag}
+        assert SECRET not in mark["data_json"]
+
+    def test_injected_text_in_a_block_list_is_also_injected(self):
+        content = [{"type": "text", "text": f"<system-reminder>{SECRET}</system-reminder>"}]
+        mark = only(facts_from_record(user(content)).marks)
+        assert (mark["kind"], json.loads(mark["data_json"])) == (
+            "injected",
+            {"tag": "system-reminder"},
+        )
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            f"<pasted_content>{SECRET}</pasted_content>",
+            f"<launch-selected-element>{SECRET}</launch-selected-element>",
+            f"<some-unknown-tag>{SECRET}</some-unknown-tag>",
+            f"look at <system-reminder>{SECRET}</system-reminder> in the middle",
+            [{"type": "image", "source": {"data": "AAAA"}}],
+        ],
+    )
+    def test_other_tags_and_image_only_content_stay_prompts(self, content):
+        mark = only(facts_from_record(user(content)).marks)
+        assert mark["kind"] == "prompt"
+        assert mark["data_json"] is None
+
+    def test_a_tag_outside_the_allow_list_is_never_stored_as_a_tag(self):
+        marks = facts_from_record(user(f"<wake-{SECRET}>x</wake-{SECRET}>")).marks
+        assert all(SECRET not in (m["data_json"] or "") for m in marks)
+
     def test_sidechain_user_records_are_not_turns(self):
         assert self.kinds(user("subagent prompt", isSidechain=True, agentId="ag1")) == []
 
@@ -298,6 +346,33 @@ class TestSessionRecords:
         assert sess["cost_usd"] == 1.25
         assert sess["lines_added"] == 10
         assert sess["lines_removed"] == 2
+
+    def test_cost_state_durations(self):
+        # ADR reading: totalAPIDuration / totalToolDuration are milliseconds.
+        rec = {
+            "type": "cost-state",
+            "sessionId": "sess-a",
+            "totalAPIDuration": 12345,
+            "totalToolDuration": 678,
+        }
+        sess = only(facts_from_record(rec, file_session_id="sess-a").sessions)
+        assert sess["api_duration_ms"] == 12345
+        assert sess["tool_duration_ms"] == 678
+
+    def test_cost_state_durations_of_another_session_are_ignored(self):
+        rec = {"type": "cost-state", "sessionId": "sess-old", "totalAPIDuration": 5}
+        assert facts_from_record(rec, file_session_id="sess-a").sessions == []
+
+    @pytest.mark.parametrize("maker", [assistant, user, lambda **kw: system("x", **kw)])
+    def test_entrypoint_is_captured_from_assistant_user_and_system(self, maker):
+        rec = maker(entrypoint="cli")
+        rec["entrypoint"] = "cli"
+        sess = only([s for s in facts_from_record(rec).sessions if "entrypoint" in s])
+        assert sess == {"session_id": "sess-a", "entrypoint": "cli"}
+
+    def test_entrypoint_that_is_not_an_enum_is_dropped(self):
+        rec = assistant(entrypoint=f"{SECRET} with spaces!")
+        assert [s for s in facts_from_record(rec).sessions if s.get("entrypoint")] == []
 
     def test_cost_state_of_a_copied_other_session_is_ignored(self):
         rec = {"type": "cost-state", "sessionId": "sess-old", "totalCostUSD": 9.0}
