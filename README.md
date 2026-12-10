@@ -31,25 +31,30 @@ only reads them, and the systemd unit it installs mounts them read-only as a sec
 ## Install and run
 
 ```bash
-git clone https://github.com/rtk94/claude-growthbook-watcher
-cd claude-growthbook-watcher
-uv sync
-uv run cgw watch --once        # one pass: record a baseline, print what changed, exit
-uv run cgw install-unit        # write ~/.config/systemd/user/cgw.service (does not start it)
+uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher
+cgw watch --once               # one pass: record a baseline, print what changed, exit
+cgw install-unit               # write ~/.config/systemd/user/cgw.service (does not start it)
+systemctl --user daemon-reload
 systemctl --user enable --now cgw
 ```
 
-`install-unit` prints the `systemctl` line rather than running it. To customise the unit, use a
+To upgrade, run the same `uv tool install` with `--force`, then `systemctl --user restart cgw`.
+
+Install the service from a fixed copy like this, not from a development checkout: the unit runs
+whichever `cgw` you ran `install-unit` with, and a checkout's `cgw` follows whatever branch is
+checked out at the next restart.
+
+`install-unit` prints the `systemctl` lines rather than running them. To customise the unit, use a
 drop-in (`systemctl --user edit cgw`); `install-unit` will not overwrite a unit you edited unless
 you pass `--force`.
 
 ## Reading the log
 
 ```bash
-uv run cgw report                                  # whole timeline, oldest first
-uv run cgw report --since 7d --source settings     # model/effort changes this week
-uv run cgw report -v --key 'flags.tengu_*'         # with attribution detail and fetch times
-uv run cgw report --limit 20                       # the 20 newest changes
+cgw report                                  # whole timeline, oldest first
+cgw report --since 7d --source settings     # model/effort changes this week
+cgw report -v --key 'flags.tengu_*'         # with attribution detail and fetch times
+cgw report --limit 20                       # the 20 newest changes
 ```
 
 `--since` takes `30m`, `24h`, `7d`, a date (local midnight) or a full timestamp. The report opens
