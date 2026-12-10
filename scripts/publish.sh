@@ -33,7 +33,7 @@ esac
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 config=${CGW_PUBLISH_CONFIG:-$HOME/.config/cgw-publish}
 work=${CGW_PUBLISH_WORK:-${XDG_CACHE_HOME:-$HOME/.cache}/cgw-publish/export}
-public_url=${CGW_PUBLIC_URL:-git@github.com:rtk94/claude-growthbook-watcher.git}
+public_url=${CGW_PUBLIC_URL:-https://github.com/rtk94/claude-growthbook-watcher.git}
 replacements=$config/replacements.txt
 messages=$config/messages.txt
 mailmap=$config/mailmap
