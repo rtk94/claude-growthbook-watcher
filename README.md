@@ -1,14 +1,17 @@
 # claude-growthbook-watcher
 
-Claude Code receives feature flags from Anthropic's GrowthBook server and caches them in
-`~/.claude.json`. They change without notice, and some of them change how your sessions run.
-`cgw` watches that cache and your model/effort settings, and logs every change with its most
-likely cause:
+[![CI](https://github.com/rtk94/claude-growthbook-watcher/actions/workflows/ci.yml/badge.svg)](https://github.com/rtk94/claude-growthbook-watcher/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue.svg)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-lightgrey.svg)
 
-- `server`: the flag cache was refetched (with the Claude Code version that fetched it)
-- `command`: a `/model` or `/effort` command in a session transcript within 15 s of the write
-- `startup_gap`: the change happened while the watcher was not running
-- `unknown`: none of the above
+**Know when Claude Code changes underneath you.**
+
+Claude Code receives feature flags from Anthropic's [GrowthBook](https://www.growthbook.io/) server
+and caches them in `~/.claude.json`. There are about 1,750 of them, mostly with opaque names
+like `tengu_velvet_hammer_*`. They change without notice, and some of them change how your sessions
+run. `cgw` watches that cache and your model/effort settings, logs every change with its most
+likely cause, and is building toward evidence about what individual flags actually do.
 
 ```
 $ cgw report --since 24h
@@ -19,16 +22,55 @@ $ cgw report --since 24h
 2 changes, 2 keys, attributed to: command, server
 ```
 
-It never writes to any Claude Code file. Claude Code rewrites them concurrently, so the watcher
-only reads them, and the systemd unit it installs mounts them read-only as a second guard.
+> Not affiliated with or endorsed by Anthropic. `cgw` only reads files Claude Code already keeps
+> on your machine; it never talks to Anthropic's servers and never modifies Claude Code's files.
 
-## Requirements
+## Contents
 
-- Linux (it uses inotify; it falls back to polling where inotify is unavailable)
-- Python 3.13 and [uv](https://docs.astral.sh/uv/)
-- systemd user services, to run it in the background (optional)
+- [Why](#why)
+- [What it does today](#what-it-does-today)
+- [Install](#install)
+- [Usage](#usage)
+- [How it works](#how-it-works)
+- [Safety and privacy](#safety-and-privacy)
+- [Project status](#project-status)
+- [Roadmap](#roadmap)
+- [Long-term goals](#long-term-goals)
+- [Contributing](#contributing)
+- [FAQ](#faq)
+- [License](#license)
 
-## Install and run
+## Why
+
+If Claude Code starts behaving differently, such as thinking less, compacting earlier, or
+refusing more, the cause might be you, a new Claude Code version, the model, or a flag flipped on
+the server. Without a record, you can't tell which. `cgw` keeps that record, so "did something
+change?" has an answer with a timestamp and a likely cause.
+
+## What it does today
+
+- **Watches** the flag cache (`cachedGrowthBookFeatures`, `cachedExperimentData`, the
+  `unpin*LaunchEffort` keys) and your settings (`model`, `effortLevel`, `autoCompactWindow`,
+  `switchModelsOnFlag`, `modelSettings`, and `env` variables named like
+  `MODEL|EFFORT|THINK|BUDGET|REASON`).
+- **Logs every change within seconds**, as a diff: about 2,100 tracked keys, stored as changes
+  only, not snapshots.
+- **Attributes each change** to its most likely cause:
+
+  | Attribution | Meaning |
+  |---|---|
+  | `server` | The flag cache was refetched; records the Claude Code version that fetched it |
+  | `command` | A `/model` or `/effort` command in a session transcript within 15 s of the write |
+  | `startup_gap` | The change happened while `cgw` wasn't running |
+  | `unknown` | None of the above |
+
+- **Reports** a timeline you can filter by key, source and time.
+- **Runs as a systemd user service** that mounts Claude Code's files read-only.
+
+## Install
+
+Requirements: Linux, Python 3.13+, [uv](https://docs.astral.sh/uv/). systemd is optional, for
+running in the background.
 
 ```bash
 uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher
@@ -48,43 +90,153 @@ checked out at the next restart.
 drop-in (`systemctl --user edit cgw`); `install-unit` will not overwrite a unit you edited unless
 you pass `--force`.
 
-## Reading the log
+macOS and WSL2 are not supported yet; see [#4](https://github.com/rtk94/claude-growthbook-watcher/issues/4)
+and [#5](https://github.com/rtk94/claude-growthbook-watcher/issues/5) if you'd like to help.
+
+## Usage
 
 ```bash
 cgw report                                  # whole timeline, oldest first
 cgw report --since 7d --source settings     # model/effort changes this week
 cgw report -v --key 'flags.tengu_*'         # with attribution detail and fetch times
 cgw report --limit 20                       # the 20 newest changes
+cgw watch --once                            # one pass in the foreground
 ```
 
 `--since` takes `30m`, `24h`, `7d`, a date (local midnight) or a full timestamp. The report opens
 the database read-only, so it never blocks the running service.
 
 The database is `~/.local/share/claude-growthbook-watcher/cgw.db`. Set `CGW_DB` or pass `--db` to
-use another path.
-
-## What is tracked
-
-- Every flag in `cachedGrowthBookFeatures`, flattened to `flags.<name>.<sub>` keys, plus
-  `cachedExperimentData` and the `unpin*LaunchEffort` keys.
-- From `~/.claude/settings.json`: `model`, `effortLevel`, `autoCompactWindow`,
-  `switchModelsOnFlag`, the `modelSettings` subtree, and `env` variables whose names match
-  `MODEL|EFFORT|THINK|BUDGET|REASON`.
-
-Only changes are stored, not full snapshots. Nothing from your prompts or transcripts is stored;
-transcripts are only searched for the `/model` and `/effort` commands used in attribution.
-
-## Development
+use another path. It's plain SQLite, so you can query it directly:
 
 ```bash
+sqlite3 -readonly ~/.local/share/claude-growthbook-watcher/cgw.db \
+  "SELECT ts, key, old_json, new_json FROM events WHERE attribution = 'server' ORDER BY ts DESC LIMIT 10"
+```
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["~/.claude.json<br/>flag cache"] --> W
+    B["settings.json"] --> W
+    W["watch<br/>inotify, debounced"] --> E["extract + flatten<br/>tracked keys only"]
+    E --> D["diff<br/>against last state"]
+    D --> T["attribute<br/>fetch time, transcripts"]
+    T --> S[("SQLite<br/>events")]
+    S --> R["cgw report"]
+    P["session transcripts"] -.-> T
+```
+
+- **Watch.** inotify on each source's parent directory, because Claude Code replaces files by
+  rename. A change arrives as a burst of events, so passes are debounced. It falls back to polling
+  if inotify is unavailable.
+- **Extract and flatten.** Nested flags become dotted keys (`flags.<name>.<sub>`). Arrays are
+  single values compared as multisets, so a reorder is not a change. Empty values, `false` and
+  `null` are kept, and an absent key stays distinct from a `null` value.
+- **Diff.** Type-strict, so `0` → `false` is a change. Only changes are stored.
+- **Attribute.** A flag change with a fetch time that moved forward is a `server` push. A fetch
+  time going backwards is a restored backup, not a push. Settings changes are matched against
+  `/model` and `/effort` entries in recent session transcripts, read from the end and only as far
+  back as needed.
+- **Fail safe.** A source that is missing, half-written or malformed is skipped with the stored
+  state intact, never treated as "everything was deleted".
+
+Design decisions are recorded in [`docs/adr/`](docs/adr/), and the architecture reference is
+[`AGENTS.md`](AGENTS.md).
+
+## Safety and privacy
+
+- **Read-only.** `cgw` never writes to `~/.claude.json`, `~/.claude/` or your settings. Claude
+  Code rewrites those files concurrently, and a write could corrupt them. The systemd unit
+  enforces this at the kernel level with `ReadOnlyPaths`.
+- **Local only.** No network access and no telemetry. The database stays on your machine.
+- **No conversation content.** The change log holds flag and setting values. Transcripts are only
+  searched for `/model` and `/effort` commands, and their text is never stored.
+
+Found a way `cgw` could write to or leak from those files? Please report it privately; see
+[SECURITY.md](SECURITY.md).
+
+## Project status
+
+**Version 0.1.0. Phase 1 is complete and in daily use. Phase 2 is in progress.**
+
+| Phase | What | Status |
+|---|---|---|
+| 1. Collector | Watch, diff, attribute, report, systemd service | ✅ Done, running as a service |
+| 2. Session metrics | Per-request metrics from transcripts, joined to the flag state | 🚧 In progress ([#1](https://github.com/rtk94/claude-growthbook-watcher/issues/1)) |
+| 3. Inference | Evidence about what individual flags do | 📋 Planned ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2)) |
+
+Known limitations:
+
+- Linux only, tested on Debian.
+- auditd attribution is detection-only; records aren't parsed yet
+  ([#3](https://github.com/rtk94/claude-growthbook-watcher/issues/3)).
+- Attribution is a best guess: `unknown` means nothing explained the change.
+
+## Roadmap
+
+**Phase 2: session metrics** ([#1](https://github.com/rtk94/claude-growthbook-watcher/issues/1))
+
+- [x] `cgw ingest`: incremental transcript ingest into per-request facts (tokens, tool calls,
+  compactions, API errors, retries), with no text stored
+- [ ] Flag join: link every request to the flag state in effect, with collector coverage tracking
+- [ ] `cgw sessions`: per-session metrics report
+- [ ] Ingest on a timer, request settings (betas, limits, thinking mode), `cgw backup`
+
+**Phase 3: inference** ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2))
+
+- [ ] Cluster flags that flip together, so effects aren't misattributed
+- [ ] Before/after comparisons for a flag flip, with sample sizes
+- [ ] Flag-string diffs between Claude Code binaries
+
+**Platform and packaging**
+
+- [ ] macOS ([#4](https://github.com/rtk94/claude-growthbook-watcher/issues/4)), WSL2 ([#5](https://github.com/rtk94/claude-growthbook-watcher/issues/5))
+- [ ] `cgw report --json` ([#6](https://github.com/rtk94/claude-growthbook-watcher/issues/6))
+- [ ] PyPI release ([#7](https://github.com/rtk94/claude-growthbook-watcher/issues/7))
+
+## Long-term goals
+
+1. **A complete, trustworthy record.** Every change to how Claude Code is configured on your
+   machine, logged within seconds with a cause, and nothing missed while the service runs.
+2. **Evidence, not folklore, about flags.** When a flag flips, show what measurably changed in
+   real sessions, with sample sizes, and say "unknown" when the data doesn't support a conclusion.
+3. **Shared knowledge.** A community record of what specific flags appear to do, built from
+   observations people can check. Seen a flag change and noticed something? Open a
+   [flag observation](https://github.com/rtk94/claude-growthbook-watcher/issues/new?template=flag_observation.yml).
+4. **Stay small and safe.** Stdlib-first Python, read-only toward Claude Code, local-only data.
+
+## Contributing
+
+Contributions are welcome: code, testing on other platforms, and flag observations.
+
+- Start with [CONTRIBUTING.md](CONTRIBUTING.md) for setup, workflow and conventions.
+- Good first issues are [labelled](https://github.com/rtk94/claude-growthbook-watcher/labels/good%20first%20issue).
+- Questions and ideas go in [Discussions](https://github.com/rtk94/claude-growthbook-watcher/discussions).
+- This project follows a [Code of Conduct](CODE_OF_CONDUCT.md).
+
+```bash
+git clone https://github.com/rtk94/claude-growthbook-watcher && cd claude-growthbook-watcher
+uv sync
 uv run pytest -q
 uv run ruff check . && uv run ruff format --check .
 ```
 
-`AGENTS.md` describes the architecture, `docs/adr/` the decisions, and `docs/STATUS.md` the
-history. Planned next: per-session metrics from transcripts joined to the flag state, then
-analysis of what individual flags do.
+## FAQ
+
+**Does this change how Claude Code behaves?** No. It only reads files. It can't flip flags, and
+it doesn't contact any server.
+
+**Do I need to run it all the time?** For a complete record, yes, which is what the service is
+for. If it wasn't running, the next start records what changed in the meantime as `startup_gap`.
+
+**Can it tell me what a flag does?** Not yet. That is Phase 3. Today it tells you *when* a flag
+changed and *what else* changed at the same moment.
+
+**Will it work with Claude Code on the Windows side, outside WSL?** Not today; see
+[#5](https://github.com/rtk94/claude-growthbook-watcher/issues/5).
 
 ## License
 
-MIT
+[MIT](LICENSE). See [CHANGELOG.md](CHANGELOG.md) for release history.

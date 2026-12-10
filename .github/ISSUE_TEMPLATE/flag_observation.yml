@@ -1,0 +1,49 @@
+name: Flag observation
+description: You saw a flag change and noticed something. Help build a shared record of what flags do.
+labels: ["flag observation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Observations are most useful when someone else could check them. Share what you saw,
+        and say plainly how sure you are. "I'm not sure" is a fine answer.
+
+        **Don't paste conversation content.** Describe behaviour instead ("compacted at about
+        half the usual context", "thinking blocks stopped appearing").
+  - type: input
+    id: flag
+    attributes:
+      label: Flag key
+      placeholder: flags.tengu_example_flag
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: The change
+      description: "From `cgw report -v --key '<flag>*'`: the old and new value, when, and the Claude Code version."
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: What you noticed
+      description: What behaved differently, and when relative to the flip.
+    validations:
+      required: true
+  - type: textarea
+    id: confounders
+    attributes:
+      label: What else changed at the same time
+      description: Other flags in the same fetch, a Claude Code update, a model or effort change. Flags often flip together, so this matters.
+  - type: dropdown
+    id: confidence
+    attributes:
+      label: Confidence
+      options:
+        - Hunch, one occurrence
+        - Seen several times
+        - Reproduced by toggling conditions
+    validations:
+      required: true

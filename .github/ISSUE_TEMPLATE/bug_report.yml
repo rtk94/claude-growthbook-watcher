@@ -1,0 +1,48 @@
+name: Bug report
+description: Something doesn't work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Please don't paste real transcript content, session ids, home
+        directory paths or hostnames**; replace them with placeholders like `/home/user`.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. cgw watch --once
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output or logs
+      description: "Command output, or `journalctl --user -u cgw --since '1 hour ago'` for the service."
+      render: text
+  - type: input
+    id: cgw-version
+    attributes:
+      label: cgw version
+      description: "The commit you installed, e.g. from `uv tool list` or `git rev-parse --short HEAD`."
+  - type: input
+    id: cc-version
+    attributes:
+      label: Claude Code version
+      description: "Output of `claude --version`."
+  - type: input
+    id: os
+    attributes:
+      label: OS and Python version
+      placeholder: Ubuntu 24.04, Python 3.13.1
+    validations:
+      required: true
