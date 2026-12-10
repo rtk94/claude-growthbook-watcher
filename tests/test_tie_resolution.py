@@ -5,7 +5,7 @@ import itertools
 import sqlite3
 
 import pytest
-from synthetic import assistant, lines, tool_use, user, write_transcript
+from synthetic import api_request, assistant, lines, tool_use, user, write_transcript
 
 from claude_growthbook_watcher.ingest import run_ingest
 
@@ -218,3 +218,56 @@ class TestAfterResolution:
             {"session_id": "sess-a", "requests_main": 1, "prompts": 0, "tool_calls": 0},
             {"session_id": "sess-b", "requests_main": 2, "prompts": 1, "tool_calls": 1},
         ]
+
+
+class TestRequestConfigsTakePart:
+    """An api-request copied into a successor session at the same ts goes to the earlier starter."""
+
+    @pytest.mark.parametrize("order", list(itertools.permutations(["sess-a", "sess-b"])))
+    def test_the_earlier_starting_session_wins_though_its_id_is_larger(self, tree, db, order):
+        records = {
+            "sess-a": [api_request(ref="cfg", session="sess-a", ts="2026-12-10T10:00:05.000Z")],
+            "sess-b": [
+                own("sess-b", "first", 0),
+                api_request(ref="cfg", session="sess-b", ts="2026-12-10T10:00:05.000Z"),
+            ],
+        }
+        for session in order:
+            write(tree, session, records[session])
+            ingest(tree, db)
+        assert q(db, "SELECT session_id FROM request_configs") == [{"session_id": "sess-b"}]
+
+    @pytest.mark.parametrize("order", list(itertools.permutations(["sess-a", "sess-b"])))
+    def test_in_one_run_too(self, tree, db, order):
+        for session in order:
+            records = [api_request(ref="cfg", session=session, ts="2026-12-10T10:00:05.000Z")]
+            if session == "sess-b":
+                records.insert(0, own("sess-b", "first", 0))
+            write(tree, session, records)
+        ingest(tree, db)
+        assert q(db, "SELECT session_id FROM request_configs") == [{"session_id": "sess-b"}]
+
+
+class TestFullRereadOfResolvedTies:
+    """The owner after resolution must not be taken and handed back within a re-read."""
+
+    def snapshot(self, db):
+        tables = ("requests", "tool_calls", "marks", "request_configs", "tie_alternatives")
+        return {t: q(db, f"SELECT * FROM {t} ORDER BY 1, 2") for t in tables}
+
+    def test_repeated_full_rereads_write_nothing_and_change_nothing(self, tree, db):
+        for session, records in HISTORY.items():
+            write(tree, session, records)
+        # the tied api-request too: sess-b (larger id) starts first
+        for session in HISTORY:
+            with (tree / "projects" / "-home-user-proj" / f"{session}.jsonl").open("a") as f:
+                f.write(
+                    lines(api_request(ref="cfg", session=session, ts="2026-12-10T10:00:05.000Z"))
+                )
+        ingest(tree, db)
+        before = self.snapshot(db)
+        assert before["request_configs"][0]["session_id"] == WINNER
+        for _ in range(2):
+            stats = ingest(tree, db, full=True)
+            assert stats.rows_written == 0
+            assert self.snapshot(db) == before

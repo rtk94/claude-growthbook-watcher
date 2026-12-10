@@ -7,6 +7,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .backup import DEFAULT_KEEP, BackupError, backup_sqlite, scrub_identifying_text
 from .diff import MISSING
 from .ingest import IngestAlreadyRunning, ProjectsDirNotFound, run_ingest
 from .report import parse_since, render
@@ -47,6 +48,14 @@ def _counting_number(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
     if value < 0:
         raise argparse.ArgumentTypeError(f"must not be negative, got {value}")
+    return value
+
+
+def _keep_count(text: str) -> int:
+    """At least 1: ``--keep 0`` would delete the backup just written."""
+    value = _counting_number(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
     return value
 
 
@@ -97,6 +106,24 @@ def build_parser() -> argparse.ArgumentParser:
     sessions.add_argument(
         "--limit", type=_counting_number, metavar="N", help="at most N sessions, the newest"
     )
+
+    backup = subcommands.add_parser(
+        "backup", help="write a consistent, gzipped copy of the database and prune old copies"
+    )
+    _add_common(backup, suppress=True)
+    backup.add_argument("directory", type=Path, help="where to write cgw-<UTC stamp>.db.gz")
+    backup.add_argument(
+        "--keep",
+        type=_keep_count,
+        default=None,
+        metavar="N",
+        help=f"keep the newest N backups (default {DEFAULT_KEEP}); with --scrub, N scrubbed copies",
+    )
+    backup.add_argument(
+        "--scrub",
+        action="store_true",
+        help="replace project names, transcript paths and event details, for sharing",
+    )
     return parser
 
 
@@ -114,6 +141,8 @@ def main(argv: list[str] | None = None) -> int:
         return _install_unit(db_path=db_path, force=args.force)
     if args.command == "ingest":
         return _ingest(db_path, full=args.full)
+    if args.command == "backup":
+        return _backup(db_path, args)
     if args.command == "report":
         return _report(db_path, args)
     if args.command == "sessions":
@@ -201,6 +230,21 @@ def _sessions(db_path: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def _backup(db_path: Path, args: argparse.Namespace) -> int:
+    try:
+        info = backup_sqlite(
+            db_path,
+            args.directory,
+            scrub=scrub_identifying_text if args.scrub else None,
+            keep=args.keep,
+        )
+    except (BackupError, OSError) as exc:
+        print(f"backup failed: {exc}", file=sys.stderr)
+        return 1
+    print(info.path)
+    return 0
+
+
 def _ingest(db_path: Path, *, full: bool) -> int:
     projects = Path.home() / ".claude" / "projects"
     try:
@@ -226,10 +270,14 @@ def _install_unit(*, db_path: Path | None, force: bool) -> int:
     except UnitExists as exc:
         print(exc, file=sys.stderr)
         return 1
-    print(f"wrote {written}")
-    print("enable it with:")
+    except OSError as exc:
+        print(f"cannot write the unit files: {exc}", file=sys.stderr)
+        return 1
+    print(f"wrote {written} and the ingest and backup units beside it")
+    print("enable them with:")
     print("    systemctl --user daemon-reload")
     print("    systemctl --user enable --now cgw")
+    print("    systemctl --user enable --now cgw-ingest.timer cgw-backup.timer")
     return 0
 
 

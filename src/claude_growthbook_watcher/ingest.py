@@ -23,7 +23,8 @@ DEFAULT_CHUNK_ROWS = 2000
 # A line is parsed only if it names a wanted type; json spacing varies, so match the bare quoted
 # name. This may only skip lines that cannot be wanted records.
 _WANTED = tuple(
-    f'"{name}"'.encode() for name in ("assistant", "user", "system", "cost-state", "derived-from")
+    f'"{name}"'.encode()
+    for name in ("assistant", "user", "system", "cost-state", "derived-from", "api-request")
 )
 
 
@@ -113,6 +114,7 @@ def _ingest(store: Store, projects_dir: Path, *, full: bool, chunk_rows: int) ->
         [p for p, row in known.items() if p not in seen and not row["missing_since"]]
     )
     store.resolve_ties()
+    stats.rows_written += store.uncounted_moves  # owner changes no write counted: net only
     stats.ties = store.tally.ties - ties0
     stats.moved = store.tally.moved - moved0
     return stats
@@ -136,6 +138,7 @@ def _count(facts: Facts) -> int:
         + len(facts.tool_results)
         + len(facts.marks)
         + len(facts.sessions)
+        + len(facts.request_configs)
     )
 
 
@@ -145,6 +148,7 @@ def _extend(into: Facts, more: Facts) -> None:
     into.tool_results += more.tool_results
     into.marks += more.marks
     into.sessions += more.sessions
+    into.request_configs += more.request_configs
 
 
 def _merge_sessions(rows: list[dict]) -> list[dict]:

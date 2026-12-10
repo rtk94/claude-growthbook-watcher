@@ -1,6 +1,6 @@
-"""The systemd user unit.
+"""The systemd user units: the watcher, plus a timed ingest and a timed backup.
 
-`cgw install-unit` writes the file and prints the command to enable it. It never starts or
+`cgw install-unit` writes the files and prints the commands to enable them. It never starts or
 enables anything itself: a background service that appears without being asked for is a surprise,
 and surprises belong to the user, not the installer.
 """
@@ -10,6 +10,14 @@ from collections.abc import Sequence
 from pathlib import Path
 
 UNIT_NAME = "cgw.service"
+INGEST_SERVICE = "cgw-ingest.service"
+INGEST_TIMER = "cgw-ingest.timer"
+BACKUP_SERVICE = "cgw-backup.service"
+BACKUP_TIMER = "cgw-backup.timer"
+
+#: Where the backup service writes. `%h` is systemd's own home specifier, so the unit does not
+#: depend on the home directory of whoever ran `install-unit`.
+BACKUP_DIR = "%h/.local/share/claude-growthbook-watcher/backups"
 
 #: First line of every unit we write. A file carrying it is ours to replace; one without it is
 #: the user's, and is never touched without --force. Customisation goes in a drop-in
@@ -45,6 +53,42 @@ PrivateTmp=yes
 WantedBy=default.target
 """
 
+_ONESHOT = """\
+{marker}
+# Run by {timer}; not enabled itself. Customise with `systemctl --user edit {name}`.
+
+[Unit]
+Description={description}
+Documentation=https://github.com/rtk94/claude-growthbook-watcher
+
+[Service]
+Type=oneshot
+ExecStart={exec_line}
+# Defence in depth for the one hard rule: never write a Claude Code file. The database directory
+# is deliberately not listed: reading a WAL database needs its -shm file, so it must stay writable.
+ReadOnlyPaths={read_only}
+NoNewPrivileges=yes
+PrivateTmp=yes
+Nice=10
+TimeoutStartSec={timeout}
+"""
+
+_TIMER = """\
+{marker}
+# Customise with `systemctl --user edit {name}`.
+
+[Unit]
+Description={description}
+
+[Timer]
+OnCalendar={calendar}
+# A run missed while the machine was off happens at the next start.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+"""
+
 
 class UnitExists(Exception):
     """A unit file is already there and was not written by us."""
@@ -75,6 +119,74 @@ def unit_text(
     exec_line += " watch"
     paths = [*_READ_ONLY, *(f"-{path}" for path in read_only_extra)]
     return _TEMPLATE.format(marker=MARKER, exec_line=exec_line, read_only=" ".join(paths))
+
+
+def _oneshot_text(
+    *,
+    name: str,
+    timer: str,
+    description: str,
+    exec_path: str | Path,
+    db_path: str | Path | None,
+    command: str,
+    timeout: str,
+    read_only_extra: Sequence[str | Path],
+) -> str:
+    exec_line = systemd_arg(exec_path)
+    if db_path is not None:
+        exec_line += f" --db {systemd_arg(db_path)}"
+    paths = [*_READ_ONLY, *(f"-{path}" for path in read_only_extra)]
+    return _ONESHOT.format(
+        marker=MARKER,
+        name=name,
+        timer=timer,
+        description=description,
+        timeout=timeout,
+        exec_line=f"{exec_line} {command}",
+        read_only=" ".join(paths),
+    )
+
+
+def unit_texts(
+    *,
+    exec_path: str | Path,
+    db_path: str | Path | None = None,
+    read_only_extra: Sequence[str | Path] = (),
+) -> dict[str, str]:
+    """Every unit file by name: the watcher, then the ingest and backup services and timers."""
+    common = {"exec_path": exec_path, "db_path": db_path, "read_only_extra": read_only_extra}
+    return {
+        UNIT_NAME: unit_text(**common),
+        INGEST_SERVICE: _oneshot_text(
+            name=INGEST_SERVICE,
+            timer=INGEST_TIMER,
+            description="Read Claude Code session transcripts into the cgw database",
+            command="ingest",
+            # The first run after an upgrade re-reads every transcript.
+            timeout="30min",
+            **common,
+        ),
+        INGEST_TIMER: _TIMER.format(
+            marker=MARKER,
+            name=INGEST_TIMER,
+            description="Ingest Claude Code session transcripts every 15 minutes",
+            calendar="*:0/15",
+        ),
+        BACKUP_SERVICE: _oneshot_text(
+            name=BACKUP_SERVICE,
+            timer=BACKUP_TIMER,
+            description="Back up the cgw database",
+            command=f"backup {BACKUP_DIR}",
+            timeout="15min",
+            **common,
+        ),
+        BACKUP_TIMER: _TIMER.format(
+            marker=MARKER,
+            name=BACKUP_TIMER,
+            description="Back up the cgw database daily",
+            calendar="daily",
+        ),
+    }
 
 
 def unit_path(home: Path | None = None) -> Path:
@@ -110,29 +222,37 @@ def install_unit(
     db_path: str | Path | None = None,
     force: bool = False,
 ) -> Path:
-    """Write the unit file and return its path.
+    """Write the unit files and return the path of ``cgw.service``.
 
     Refuses to touch a unit file that does not carry our marker, unless ``force``: that file is
-    the user's, and silently replacing it would be worse than stopping.
+    the user's, and silently replacing it would be worse than stopping. Every file is checked
+    before any is written, so a refusal leaves the directory as it was.
     """
-    path = unit_path(home)
-    wanted = unit_text(
-        exec_path=exec_path,
-        db_path=db_path,
-        read_only_extra=settings_read_only_paths(home),
+    main = unit_path(home)
+    wanted = unit_texts(
+        exec_path=exec_path, db_path=db_path, read_only_extra=settings_read_only_paths(home)
     )
-    if path.exists():
-        existing = path.read_text()
-        if existing == wanted:
-            return path
-        if not force and not existing.startswith(MARKER):
-            raise UnitExists(
-                f"{path} exists and was not written by cgw; review it, or pass --force "
-                "to replace it"
-            )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic, per the project's rule for state files: a half-written unit would fail to start.
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(wanted)
-    os.replace(temporary, path)
-    return path
+    changed: list[tuple[Path, str]] = []
+    for name, text in wanted.items():
+        path = main.with_name(name)
+        if path.exists():
+            existing = path.read_text()
+            if existing == text:
+                continue
+            if not force and not existing.startswith(MARKER):
+                raise UnitExists(
+                    f"{path} exists and was not written by cgw; review it, or pass --force "
+                    "to replace it"
+                )
+        changed.append((path, text))
+    main.parent.mkdir(parents=True, exist_ok=True)
+    for path, text in changed:
+        # Atomic, per the project's rule for state files: a half-written unit would fail to start.
+        temporary = path.with_name(path.name + ".tmp")
+        try:
+            temporary.write_text(text)
+            os.replace(temporary, path)
+        except OSError:
+            temporary.unlink(missing_ok=True)
+            raise
+    return main

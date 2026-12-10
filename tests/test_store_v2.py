@@ -60,7 +60,6 @@ def test_fresh_database_has_the_v2_tables(db):
         "transcript_files",
         "collector_runs",
     } <= names
-    assert "request_configs" not in names  # stage C
 
 
 class TestMigrationFromV1:

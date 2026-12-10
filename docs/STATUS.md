@@ -131,3 +131,15 @@
   hook with private literals. Its first full-history run found that merge commits made through
   GitHub's web and API carry the account's email as author (#8, #9, #10), which the export had
   never been exposed to.
+- 2026-12-10: Phase 2 stage C (branch `feat/stage-c`): request settings from `api-request`
+  records (schema v4, re-read on upgrade), `cgw backup` adapted from the Organon's SQLite online
+  backup (consistent under a writer, integrity-checked, atomic, 0600, `--keep` rotation, `--scrub`
+  into separately named copies), and ingest (15 min) and backup (daily) timers from `install-unit`.
+  Real data caught what the tests and review missed: `safeguards` lives under `params`, not at the
+  top (the parser and the test builder shared the wrong guess); a `--full` re-read never refreshed
+  stored rows, so parser fixes never reached old data; once refresh existed, split records of one
+  response overwrote each other in record order (now merged column by column), and repeat re-reads
+  reported phantom writes (15 on the real tree, now 0). Verified on copies of the live database:
+  counts equal the survey (20,235 requests, 22,226 tool calls), 225 requests carry a safeguards
+  count, 46 distinct request configs and 41 sessions that changed configs mid-session, backups
+  restore at v4 and the scrubbed copy holds no home path or private string at the byte level.

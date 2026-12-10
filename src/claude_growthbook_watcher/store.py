@@ -19,7 +19,7 @@ from .sqlite_setup import connect_reader, connect_writer, write
 from .times import utc_iso
 from .views import statements as _view_statements
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # One tuple of statements per schema version, all above the version found run inside one
 # transaction. Not executescript(): pysqlite commits any open transaction before running a script,
@@ -134,7 +134,22 @@ _V3 = (
     *_view_statements(),
 )
 
-_MIGRATIONS = (_V1, _V2, _V3)
+# Stage C: the settings each request was sent with. The offsets are forgotten, as in version 3, so
+# the next ingest re-reads every transcript and yields the api-request rows it never looked at.
+_V4 = (
+    """
+    CREATE TABLE IF NOT EXISTS request_configs (
+        request_ref TEXT PRIMARY KEY, ts TEXT NOT NULL, session_id TEXT NOT NULL, model TEXT,
+        max_tokens INTEGER, effort TEXT, thinking_type TEXT, thinking_display TEXT,
+        thinking_budget INTEGER, betas_json TEXT, context_edits_json TEXT,
+        safeguards_count INTEGER, config_hash TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS request_configs_session ON request_configs (session_id, ts)",
+    "UPDATE transcript_files SET offset = 0, size = NULL, mtime_ns = NULL",
+)
+
+_MIGRATIONS = (_V1, _V2, _V3, _V4)
 
 # Ownership upserts (ADR 0003 section 2): the stored row is replaced, whole, only by a copy with a
 # strictly earlier ts, or the same ts and a smaller session id. Order-independent and idempotent.
@@ -147,6 +162,11 @@ _REQUEST_COLUMNS = (
 _TOOL_CALL_COLUMNS = ("tool_use_id", "message_id", "session_id", "agent_id", "ts", "name")
 _MARK_COLUMNS = ("uuid", "session_id", "agent_id", "ts", "kind", "data_json")
 _RESULT_COLUMNS = ("tool_use_id", "ts", "is_error")
+_CONFIG_COLUMNS = (
+    "request_ref", "ts", "session_id", "model", "max_tokens", "effort", "thinking_type",
+    "thinking_display", "thinking_budget", "betas_json", "context_edits_json", "safeguards_count",
+    "config_hash",
+)  # fmt: skip
 _SESSION_COLUMNS = (
     "session_id", "project", "entrypoint", "derived_from", "derived_via", "cost_usd",
     "lines_added", "lines_removed", "api_duration_ms", "tool_duration_ms",
@@ -157,6 +177,7 @@ _REQUIRED = {
     "tool_calls": ("tool_use_id", "message_id", "session_id", "ts", "name"),
     "marks": ("uuid", "session_id", "ts", "kind"),
     "tool_results": ("tool_use_id", "ts"),
+    "request_configs": ("request_ref", "session_id", "ts"),
 }
 _EARLIER_WITH_SESSION = (
     "excluded.ts < {t}.ts OR (excluded.ts = {t}.ts AND excluded.session_id < {t}.session_id)"
@@ -170,10 +191,35 @@ _EARLIER_WITH_OUTCOME = (
 
 
 def _ownership_upsert(table: str, columns: tuple[str, ...], key: str, rule: str) -> str:
-    updates = ", ".join(f"{c} = excluded.{c}" for c in columns if c != key)
+    """Insert, or on a conflict let the earlier copy replace the stored one, whole.
+
+    A copy of the *same* key, ts and session (one message id written as several records, or a
+    re-read) is merged column by column instead, so the result does not depend on record order:
+    a NULL never overwrites a value, and two different values resolve to the larger. The cost is
+    that a parser fix can fill a NULL but never clear a stored value back to NULL.
+    """
+    plain = [c for c in columns if c != key]
+    where = f"({rule.format(t=table)})"
+    merge = {}
+    if "session_id" in columns:
+        same = f"excluded.ts = {table}.ts AND excluded.session_id = {table}.session_id"
+        for c in plain:
+            merge[c] = (
+                f"CASE WHEN excluded.{c} IS NULL THEN {table}.{c} WHEN {table}.{c} IS NULL "
+                f"THEN excluded.{c} ELSE max(excluded.{c}, {table}.{c}) END"
+            )
+        differs = " OR ".join(
+            f"{merge[c]} IS NOT {table}.{c}" for c in plain if c not in ("ts", "session_id")
+        )
+        where += f" OR ({same} AND ({differs}))"
+        updates = ", ".join(
+            f"{c} = CASE WHEN {same} THEN {merge[c]} ELSE excluded.{c} END" for c in plain
+        )
+    else:
+        updates = ", ".join(f"{c} = excluded.{c}" for c in plain)
     return (
         f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))}) "
-        f"ON CONFLICT ({key}) DO UPDATE SET {updates} WHERE {rule.format(t=table)}"
+        f"ON CONFLICT ({key}) DO UPDATE SET {updates} WHERE {where}"
     )
 
 
@@ -187,6 +233,9 @@ _UPSERTS = {
     "marks": _ownership_upsert("marks", _MARK_COLUMNS, "uuid", _EARLIER_WITH_SESSION),
     "tool_results": _ownership_upsert(
         "tool_results", _RESULT_COLUMNS, "tool_use_id", _EARLIER_WITH_OUTCOME
+    ),
+    "request_configs": _ownership_upsert(
+        "request_configs", _CONFIG_COLUMNS, "request_ref", _EARLIER_WITH_SESSION
     ),
 }
 
@@ -271,6 +320,9 @@ class Store:
         self.tally = WriteTally()  # running totals over this connection's write_facts calls
         # Owner of each tied-table row before this ingest touched it, so `moved` counts net changes.
         self._owner_before: dict[tuple[str, str], str] = {}
+        self._counted_moves: set[tuple[str, str]] = set()  # moved by a write that was counted
+        self._sessions_before: dict[str, tuple | None] = {}
+        self.uncounted_moves = 0  # net owner changes of the last `resolve_ties` no write counted
         self._conn = connect_reader(self.path) if read_only else connect_writer(self.path)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -404,6 +456,7 @@ class Store:
                 ("tool_calls", facts.tool_calls, _TOOL_CALL_COLUMNS),
                 ("tool_results", facts.tool_results, _RESULT_COLUMNS),
                 ("marks", facts.marks, _MARK_COLUMNS),
+                ("request_configs", facts.request_configs, _CONFIG_COLUMNS),
             ):
                 for row in rows:
                     for column in _REQUIRED[table]:
@@ -411,7 +464,20 @@ class Store:
                             raise KeyError(f"{table} fact lacks {column}")
                     before = conn.execute(_COLLISION_PROBES[table], (row[_KEYS[table]],)).fetchone()
                     written = max(conn.execute(_UPSERTS[table], _values(row, columns)).rowcount, 0)
-                    changed += written
+                    handed_over = (
+                        written
+                        and before is not None
+                        and table in _TIED_TABLES
+                        and before["session_id"] != row["session_id"]
+                    )
+                    if handed_over and before["ts"] == row["ts"]:
+                        # A tie handed to the smaller id: provisional, `resolve_ties` may hand it
+                        # back. Counted there, and only if the owner really changed.
+                        pass
+                    else:
+                        changed += written
+                        if handed_over:
+                            self._counted_moves.add((table, row[_KEYS[table]]))
                     if before is not None:
                         _tally(table, before, row, self.tally)
                         if table in _TIED_TABLES:
@@ -421,9 +487,15 @@ class Store:
                                     (table, row[_KEYS[table]]), before["session_id"]
                                 )
             for row in facts.sessions:
-                changed += max(
-                    conn.execute(_SESSION_UPSERT, _values(row, _SESSION_COLUMNS)).rowcount, 0
+                # Running totals (cost-state) are rewritten many times per read; what counts is
+                # whether the row ends up different from before the ingest (see `resolve_ties`).
+                stored = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (row["session_id"],)
+                ).fetchone()
+                self._sessions_before.setdefault(
+                    row["session_id"], None if stored is None else tuple(stored)
                 )
+                conn.execute(_SESSION_UPSERT, _values(row, _SESSION_COLUMNS))
             if file_state is not None:
                 conn.execute(
                     _FILE_UPSERT,
@@ -620,7 +692,32 @@ class Store:
                 ).fetchone()["session_id"]
                 != first
             )
+            self.uncounted_moves = sum(
+                1
+                for (table, key), first in self._owner_before.items()
+                if (table, key) not in self._counted_moves
+                and conn.execute(
+                    f"SELECT session_id FROM {table} WHERE {_KEYS[table]} = ?", (key,)
+                ).fetchone()["session_id"]
+                != first
+            )
+            self.uncounted_moves += sum(
+                1
+                for session_id, before in self._sessions_before.items()
+                if (
+                    tuple(row)
+                    if (
+                        row := conn.execute(
+                            "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                        ).fetchone()
+                    )
+                    else None
+                )
+                != before
+            )
+            self._sessions_before.clear()
             self._owner_before.clear()
+            self._counted_moves.clear()
         self.tally.moved += net
         return net
 
@@ -700,18 +797,21 @@ _TIED_TABLES = {
     "requests": _REQUEST_COLUMNS,
     "tool_calls": _TOOL_CALL_COLUMNS,
     "marks": _MARK_COLUMNS,
+    "request_configs": _CONFIG_COLUMNS,
 }
 _KEYS = {
     "requests": "message_id",
     "tool_calls": "tool_use_id",
     "marks": "uuid",
     "tool_results": "tool_use_id",
+    "request_configs": "request_ref",
 }
 _COLLISION_PROBES = {
     "requests": "SELECT * FROM requests WHERE message_id = ?",
     "tool_calls": "SELECT * FROM tool_calls WHERE tool_use_id = ?",
     "marks": "SELECT * FROM marks WHERE uuid = ?",
     "tool_results": "SELECT ts, is_error FROM tool_results WHERE tool_use_id = ?",
+    "request_configs": "SELECT * FROM request_configs WHERE request_ref = ?",
 }
 
 

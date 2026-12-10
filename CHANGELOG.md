@@ -14,14 +14,25 @@ All notable changes are recorded here. The format follows
 - `cgw sessions`: per-session metrics with the flag state each session started under.
 - Collector runs with a 60 s heartbeat, so the database knows when the watcher was running and a
   flag state is only claimed for moments it was observed.
-- Database schema version 3. Older databases upgrade automatically on first open by this version.
-  An older `cgw` refuses a newer database, so upgrade an installed service before running the new
+- Request settings: `api-request` records become `request_configs` rows (model, token limit,
+  effort, thinking mode, sorted betas, context-edit types, a config hash). Only identifier-shaped
+  values are stored; `account`, `keep` and `safeguards` contents never are (safeguards are counted).
+  `cgw sessions -v` lists a session's configs and the betas each later one added or dropped.
+- `cgw backup DIR [--keep N] [--scrub]`: a consistent, integrity-checked, gzipped copy made with
+  SQLite's online backup, written atomically with mode 0600, newest N kept (default 7). A
+  `--scrub` copy is named `cgw-scrubbed-<stamp>.db.gz` and rotated apart from real backups.
+  Stale temp files of a crashed run are removed after a day.
+- `cgw install-unit` also writes `cgw-ingest.{service,timer}` (every 15 minutes) and
+  `cgw-backup.{service,timer}` (daily). The timers are not enabled for you; the command prints
+  the line to enable them. The ingest service has a 30 min start timeout, the backup 15 min.
+- `ingest --full` now merges into stored rows with the same key, time and session: a NULL never
+  overwrites a value and differing values keep the larger, so a message split over several
+  records ends up whole whatever their order, and a parser fix reaches rows already ingested (it
+  can fill a NULL, not clear a value). An identical re-read writes 0 rows, and `rows_written`
+  counts net changes only.
+- Database schema version 4. Older databases upgrade automatically on first open by this version.
+  The next ingest re-reads every transcript once to pick up request settings. An older `cgw` refuses a newer database, so upgrade an installed service before running the new
   version against its database.
-
-### In progress
-
-- Phase 2 stage C: ingest on a timer, request settings, `cgw backup`. See
-  [#1](https://github.com/rtk94/claude-growthbook-watcher/issues/1).
 
 ## [0.1.0] - 2026-12-10
 

@@ -4,9 +4,10 @@ Read-only. Shows numbers, names and ids only; the database holds no message text
 Times are stored as UTC and shown in local time, as in ``report.py``.
 """
 
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
-from sqlite3 import Row
+from sqlite3 import OperationalError, Row
 from typing import Any
 
 from .store import Store
@@ -119,11 +120,44 @@ def _verbose(store: Store, s: Row) -> list[str]:
     )
     if tools:
         out.append("         tools " + ", ".join(f"{t['name']} {t['n']}" for t in tools))
+    out += _configs(store, s["session_id"])
     if s["derived_from"]:
         via = f" ({s['derived_via']})" if s["derived_via"] else ""
         out.append(f"         derived from {s['derived_from']}{via}")
     if s["cost_usd"] is not None:
         out.append(f"         cost ${s['cost_usd']:.2f} (as reported by Claude Code)")
+    return out
+
+
+def _configs(store: Store, session_id: str) -> list[str]:
+    """Distinct request configs in order of first use; later ones show betas against the first.
+
+    A database from before schema version 4 has no table: that is no configs, not an error.
+    """
+    try:
+        found = store.rows(
+            "SELECT config_hash, betas_json FROM request_configs WHERE session_id = ?"
+            " ORDER BY ts, request_ref",
+            (session_id,),
+        )
+    except OperationalError:
+        return []
+    configs: dict[str, set[str]] = {}
+    for row in found:
+        if row["config_hash"] not in configs:
+            try:
+                configs[row["config_hash"]] = set(json.loads(row["betas_json"] or "[]"))
+            except ValueError:
+                configs[row["config_hash"]] = set()
+    if not configs:
+        return []
+    first = next(iter(configs.values()))
+    hashes = list(configs)
+    out = [f"         configs {hashes[0]}"]
+    for name in hashes[1:]:
+        changes = [f"+{b}" for b in sorted(configs[name] - first)]
+        changes += [f"-{b}" for b in sorted(first - configs[name])]
+        out.append("                 " + "  ".join([name, *changes]))
     return out
 
 
