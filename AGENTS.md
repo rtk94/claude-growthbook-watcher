@@ -13,6 +13,8 @@ uv sync                                          # setup
 uv run cgw watch                                 # run the collector in the foreground
 uv run cgw watch --once                          # one pass, print what changed, exit
 uv run cgw report                                # change timeline
+uv run cgw report -v --key 'flags.*' --since 24h # filtered, with attribution detail
+uv run cgw install-unit                          # write the systemd user unit (does not enable it)
 uv run pytest -q                                 # test
 uv run ruff check . && uv run ruff format --check .   # lint
 systemctl --user status cgw                      # the installed service
@@ -73,7 +75,20 @@ systemctl --user status cgw                      # the installed service
   `$CGW_DB` overrides the path (tests use it). Connections come from `sqlite_setup.py`, vendored
   from the Organon `sqlite-connection-setup`; readers open `mode=ro`, so `cgw report` never blocks
   or is blocked by `cgw watch`.
-- **Report** (`cgw report`): timeline of events, filterable by key pattern and time.
+- **Report** (`cgw report`): timeline oldest first, grouped by local day, filterable by
+  `--key` glob, `--source`, `--since` (`30m`, `24h`, `7d`, a date, or a full timestamp) and
+  `--limit`. `-v` adds the attribution detail, the Claude Code version and the fetch time. Opens
+  the database read-only, so it never blocks the service and never creates a database by looking
+  for one. A bare `--since` date means local midnight, since that is the day the reader means.
+- **Unit** (`cgw install-unit`): writes `~/.config/systemd/user/cgw.service` and prints the
+  `systemctl --user enable --now cgw` line; it never enables or starts anything itself. The unit
+  sets `ReadOnlyPaths` for `~/.claude.json`, `~/.claude` and the real directory behind the
+  settings symlink, as kernel-level defence in depth for the read-only rule, and embeds the
+  effective database path so the service cannot write one database while `cgw report` reads
+  another. Units carry a marker line: one we wrote is replaced, one we did not is never touched
+  without `--force`. Customise with a drop-in (`systemctl --user edit cgw`), not in place.
+  `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME`; the other way round, every
+  test that passed a temporary directory wrote into the real unit directory.
 - Later stages: per-session metrics from transcripts, flag-string diffs between Claude Code
   binaries, flip clustering and before/after comparisons. See `docs/STATUS.md`.
 

@@ -2,12 +2,12 @@
 
 ## Phases
 
-1. **Collector** (in progress): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
+1. **Collector** (built; the service is not enabled yet): `cgw watch` + SQLite event log + `cgw report` timeline, systemd
    user unit, auditd attribution when the rule exists. Also: add `model` to claude-config's
    flag-watch hook.
    - Stage A (done): `extract`, `diff`, `store`.
    - Stage B (done): `sources`, `version`, `attribute`, `transcripts`, `watch`, `cli`.
-   - Stage C (next): `cgw report`, `cgw install-unit`, verify on the live service.
+   - Stage C (done, except enabling the service): `report`, `unit`.
 2. **Behavior data**: per-session metrics from `~/.claude/projects/**/*.jsonl` (model, effort,
    tokens, tool calls, turns, compactions, errors), joined to the flag state at session start.
 3. **Inference**: flip clustering, before/after comparisons with sample sizes, flag-string diffs
@@ -54,3 +54,25 @@
   ending before the loop stopped. Re-verified on a copy of the real file: a down-time change is
   caught by the startup pass as `startup_gap` with no false server claim, and a genuine push while
   running is `server`. 180 tests, stable over three runs.
+- 2026-12-10: stage C — `cgw report` (timeline by local day, `--key`/`--source`/`--since`/`--limit`,
+  `-v` detail, read-only connection) and `cgw install-unit`. The unit sets `ReadOnlyPaths` for
+  `~/.claude.json`, `~/.claude` and `<dotfiles repo>` (where the settings symlink
+  really points), checked with `systemd-analyze verify --user`: clean. install-unit deliberately
+  does not enable or start the service, and refuses to overwrite an edited unit without `--force`.
+  Verified `cgw report` against really-recorded events: the `startup_gap` and `server` changes from
+  the stage B run render correctly, and a missing database is a clear message, not a traceback,
+  and is not created. 230 tests. **Not done: the service is not installed or enabled on this
+  machine**, so nothing has been observed running under systemd across a reboot.
+- 2026-12-10: stage C review found a destructive bug of my own making: `unit_path()` preferred
+  `$XDG_CONFIG_HOME` over its explicit `home` argument, so with that variable set the test suite
+  wrote into the real `~/.config/systemd/user/cgw.service` and `test_force_*` overwrote it.
+  Explicit `home` now wins, the unit tests delete the variable, and the case is pinned by a test
+  that runs the suite with it set. Also fixed: `install-unit` embedded `args.db` rather than the
+  effective path, so with `$CGW_DB` set the service would have written one database while the
+  report read another; `cgw report --limit -1` and a corrupt or newer-schema database raised
+  tracebacks instead of a sentence; an unparsable stored timestamp took the whole report down;
+  `ExecStart` did not quote paths containing a space or escape `%`; the unit file was written
+  non-atomically; and re-installing from a different location accused the user of editing it.
+  `test_filters_by_time` only asserted the wanted row was present, so it passed with the filter
+  removed — now it, `--source` and `--limit` all have an excluded row, each mutation-checked.
+  248 tests. `systemd-analyze verify --user`: clean.
