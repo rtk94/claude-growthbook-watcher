@@ -74,7 +74,7 @@ Requirements: Linux, Python 3.13+, [uv](https://docs.astral.sh/uv/). systemd is 
 running in the background.
 
 ```bash
-uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher
+uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher@v0.2.0
 cgw watch --once               # one pass: record a baseline, print what changed, exit
 cgw install-unit               # write the systemd user units (does not start them)
 systemctl --user daemon-reload
@@ -88,7 +88,9 @@ systemctl --user enable --now cgw-ingest.timer cgw-backup.timer   # optional, se
 `~/.local/share/claude-growthbook-watcher/backups`, newest 7 kept). The timers are optional; the
 watcher does not need them.
 
-To upgrade, run the same `uv tool install` with `--force`, then `systemctl --user restart cgw`.
+To upgrade, run the same `uv tool install` with `--force` and the new release tag (or `@main`
+for unreleased changes), then `systemctl --user restart cgw`. Releases are listed on the
+[releases page](https://github.com/rtk94/claude-growthbook-watcher/releases).
 
 Install the service from a fixed copy like this, not from a development checkout: the unit runs
 whichever `cgw` you ran `install-unit` with, and a checkout's `cgw` follows whatever branch is
