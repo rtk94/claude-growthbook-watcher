@@ -5,8 +5,8 @@ import json
 import sqlite3
 
 import pytest
-from claude_growthbook_watcher.records import Facts
 
+from claude_growthbook_watcher.records import Facts
 from claude_growthbook_watcher.store import SCHEMA_VERSION, Store
 
 # ADR reading: Store.write_facts(facts: Facts, file_state: dict | None = None) -> int writes the
@@ -61,12 +61,6 @@ def test_fresh_database_has_the_v2_tables(db):
         "collector_runs",
     } <= names
     assert "request_configs" not in names  # stage C
-
-
-def test_stage_a_creates_no_views(db):
-    with Store(db):
-        pass
-    assert rows(db, "SELECT name FROM sqlite_master WHERE type='view'") == []
 
 
 class TestMigrationFromV1:

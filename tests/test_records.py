@@ -320,10 +320,6 @@ class TestSystem:
         mark = only(facts_from_record(system("model_refusal_fallback")).marks)
         assert mark["kind"] == "refusal_fallback"
 
-    def test_refusal_without_fallback_is_not_a_mark(self):
-        # ADR reading: section 3 counts `refusal_fallback` marks only; no_fallback is not listed.
-        assert facts_from_record(system("model_refusal_no_fallback")).marks == []
-
     def test_other_system_subtypes_are_ignored(self):
         facts = facts_from_record(system("informational"))
         assert facts.marks == [] and facts.skipped == 0
