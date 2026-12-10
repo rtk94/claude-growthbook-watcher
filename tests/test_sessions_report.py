@@ -10,7 +10,7 @@ from synthetic import SECRET, assistant, system, tool_use, user, write_subagent,
 from test_flag_views import EVENTS, RUNS
 
 from claude_growthbook_watcher.cli import main
-from claude_growthbook_watcher.sessions_report import _flags
+from claude_growthbook_watcher.sessions_report import _flags, _model
 
 # ADR reading: `cgw sessions [--since WHEN] [--project GLOB] [--model GLOB] [--limit N] [-v]` prints
 # a header line (mentions "ingest" and "<n> files"), then per local day a heading
@@ -220,6 +220,23 @@ class TestOutput:
     def test_pass_count_is_singular_only_for_one(self, passes, words):
         row = {"flags_wm_start": 2, "flags_wm_settled": 2, "flag_passes_during": passes}
         assert _flags(row) == f"flags #2 (settled #2, {words} during)"
+
+    @pytest.mark.parametrize(
+        ("model_switches", "effort_switches", "shown"),
+        [
+            (0, 0, "opus-5/high"),
+            (1, 0, "opus-5/high (+1 switch)"),
+            (1, 1, "opus-5/high (+2 switches)"),
+        ],
+    )
+    def test_switch_count_is_singular_only_for_one(self, model_switches, effort_switches, shown):
+        row = {
+            "model": "claude-opus-5",
+            "effort": "high",
+            "model_switches": model_switches,
+            "effort_switches": effort_switches,
+        }
+        assert _model(row) == shown
 
     @pytest.mark.parametrize(
         ("project", "word"),

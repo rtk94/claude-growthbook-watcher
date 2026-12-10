@@ -179,7 +179,8 @@ def _model(s: Row) -> str:
     effort = s["effort"] or "-"
     extra = ""
     if s["model_switches"] or s["effort_switches"]:
-        extra = f" (+{(s['model_switches'] or 0) + (s['effort_switches'] or 0)} switch)"
+        n = (s["model_switches"] or 0) + (s["effort_switches"] or 0)
+        extra = f" (+{n} switch)" if n == 1 else f" (+{n} switches)"
     return f"{model}/{effort}{extra}"
 
 
