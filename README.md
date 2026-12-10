@@ -106,6 +106,19 @@ cgw watch --once                            # one pass in the foreground
 `--since` takes `30m`, `24h`, `7d`, a date (local midnight) or a full timestamp. The report opens
 the database read-only, so it never blocks the running service.
 
+Session metrics come from the transcripts Claude Code keeps. `cgw ingest` reads them into the
+database (incrementally; it never writes to them), and `cgw sessions` lists each session with its
+model and effort, token and tool counts, and the flag state it started under:
+
+```bash
+cgw ingest                                  # read new transcript lines
+cgw sessions --since 7d                     # one block per session, oldest first
+cgw sessions -v --project '*myproject*'     # per-model rows, top tools, cost
+```
+
+The flags line shows `before log`, `gap?` or `down` when the collector was not watching and the
+flag state is unknown. `--model GLOB` and `--limit N` also work.
+
 The database is `~/.local/share/claude-growthbook-watcher/cgw.db`. Set `CGW_DB` or pass `--db` to
 use another path. It's plain SQLite, so you can query it directly:
 
@@ -159,7 +172,8 @@ Found a way `cgw` could write to or leak from those files? Please report it priv
 
 ## Project status
 
-**Version 0.1.0. Phase 1 is complete and in daily use. Phase 2 is in progress.**
+**Version 0.1.0. Phase 1 is complete and in daily use. Phase 2 is two-thirds done: ingest, the
+flag join and `cgw sessions` work; scheduling, request settings and backup are next.**
 
 | Phase | What | Status |
 |---|---|---|
@@ -180,8 +194,8 @@ Known limitations:
 
 - [x] `cgw ingest`: incremental transcript ingest into per-request facts (tokens, tool calls,
   compactions, API errors, retries), with no text stored
-- [ ] Flag join: link every request to the flag state in effect, with collector coverage tracking
-- [ ] `cgw sessions`: per-session metrics report
+- [x] Flag join: link every request to the flag state in effect, with collector coverage tracking
+- [x] `cgw sessions`: per-session metrics report
 - [ ] Ingest on a timer, request settings (betas, limits, thinking mode), `cgw backup`
 
 **Phase 3: inference** ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2))

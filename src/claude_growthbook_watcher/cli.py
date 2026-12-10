@@ -8,7 +8,10 @@ import sys
 from pathlib import Path
 
 from .diff import MISSING
+from .ingest import IngestAlreadyRunning, ProjectsDirNotFound, run_ingest
 from .report import parse_since, render
+from .sessions_report import query_sessions
+from .sessions_report import render as render_sessions
 from .sources import resolve_sources
 from .store import Event, Store, default_db_path
 from .unit import UnitExists, install_unit
@@ -79,6 +82,21 @@ def build_parser() -> argparse.ArgumentParser:
     unit = subcommands.add_parser("install-unit", help="write the systemd user unit")
     _add_common(unit, suppress=True)
     unit.add_argument("--force", action="store_true", help="replace an edited unit file")
+
+    ingest = subcommands.add_parser("ingest", help="read session transcripts into the database")
+    _add_common(ingest, suppress=True)
+    ingest.add_argument("--full", action="store_true", help="re-read every transcript from byte 0")
+
+    sessions = subcommands.add_parser("sessions", help="show per-session metrics and flag state")
+    _add_common(sessions, suppress=True)
+    sessions.add_argument(
+        "--since", metavar="WHEN", help="only sessions started since 30m, 24h, 7d, 2026-12-09, ..."
+    )
+    sessions.add_argument("--project", metavar="GLOB", help="project directory name")
+    sessions.add_argument("--model", metavar="GLOB", help="any model the session used")
+    sessions.add_argument(
+        "--limit", type=_counting_number, metavar="N", help="at most N sessions, the newest"
+    )
     return parser
 
 
@@ -94,8 +112,12 @@ def main(argv: list[str] | None = None) -> int:
         # The effective path, not args.db: with $CGW_DB set, a unit without --db would make the
         # service write one database while `cgw report` read another, forever showing nothing.
         return _install_unit(db_path=db_path, force=args.force)
+    if args.command == "ingest":
+        return _ingest(db_path, full=args.full)
     if args.command == "report":
         return _report(db_path, args)
+    if args.command == "sessions":
+        return _sessions(db_path, args)
     with Store(db_path) as store:
         collector = Collector(store=store, sources=resolve_sources())
         if args.once:
@@ -137,6 +159,63 @@ def _report(db_path: Path, args: argparse.Namespace) -> int:
             return 1
     for line in render(events, verbose=args.verbose):
         print(line)
+    return 0
+
+
+def _sessions(db_path: Path, args: argparse.Namespace) -> int:
+    try:
+        since = parse_since(args.since) if args.since else None
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if not db_path.exists():
+        print(f"no database at {db_path}; run `cgw ingest` first", file=sys.stderr)
+        return 1
+    try:
+        store = Store(db_path, read_only=True)
+    except (sqlite3.DatabaseError, RuntimeError, OSError) as exc:
+        print(f"cannot read {db_path}: {exc}", file=sys.stderr)
+        return 1
+    with store:
+        try:
+            if store.schema_version() < 3:
+                print(
+                    f"{db_path} predates session metrics (schema version "
+                    f"{store.schema_version()}); run `cgw ingest` to upgrade it",
+                    file=sys.stderr,
+                )
+                return 1
+            found = query_sessions(
+                store, since=since, project=args.project, model=args.model, limit=args.limit
+            )
+            lines = render_sessions(store, found, verbose=args.verbose)
+        except sqlite3.DatabaseError as exc:
+            print(f"cannot read the session data in {db_path}: {exc}", file=sys.stderr)
+            return 1
+    if not found:
+        print(lines[0])
+        print("no sessions match" if args.since or args.project or args.model else "no sessions")
+        return 0
+    for line in lines:
+        print(line)
+    return 0
+
+
+def _ingest(db_path: Path, *, full: bool) -> int:
+    projects = Path.home() / ".claude" / "projects"
+    try:
+        stats = run_ingest(projects, db_path, full=full)
+    except IngestAlreadyRunning:
+        print("ingest: already running", file=sys.stderr)
+        return 1
+    except ProjectsDirNotFound as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(
+        f"ingest: {stats.rows_written} rows written, {stats.files_opened} of "
+        f"{stats.files_seen} files read, {stats.skipped_records} records skipped, "
+        f"{stats.ties} ties, {stats.moved} moved"
+    )
     return 0
 
 

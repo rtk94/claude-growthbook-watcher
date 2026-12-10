@@ -99,3 +99,27 @@
   cc=2.1.341, logged as one pass. At 01:31 a `/model` switch (`claude-opus-5` -> `opus`) was
   recorded as `command`, matched to its transcript entry 1.09 s before the write. Both seen via
   `cgw report -v` and the journal; the service ran untouched throughout.
+- 2026-12-10: published to GitHub (`rtk94/claude-growthbook-watcher`) as a rewritten export of
+  `main` built by `scripts/publish.sh`: noreply identity, private strings replaced in every file
+  and message, then a leak scan over every file, path, message and identity, which refuses binary
+  files and fails closed. Forgejo stays the private working copy and is never rewritten. A review
+  found a fail-open scan, an unscanned binary path and an unguarded delete; all fixed, and each
+  failure path was exercised with a no-op stand-in for the rewrite tool. Verified: two dry runs
+  produced the same head commit, the published `main` equals it, and a fresh clone from GitHub
+  scans clean with only the noreply identity on all 13 commits.
+- 2026-12-10: Phase 2 design accepted (ADR 0003): per-request facts from transcripts, joined to
+  the flag log by watermark; task notifications counted separately from turns; request config
+  and a `cgw backup` command in stage C; a 15-minute ingest timer.
+- 2026-12-10: Phase 2 stages A and B (branch `feat/session-metrics`, not yet merged). Stage A:
+  `cgw ingest` turns transcripts into per-request facts (schema v2). Stage B: collector runs with a
+  60 s heartbeat, `state_at`/coverage, watermark views and `cgw sessions` (schema v3). Two review
+  rounds per stage. The real bugs they found: injected text (command output, wake prompts,
+  reminders) counted as prompts; a startup pass that skipped the flag cache recorded the gap as
+  quiet; a failed run row was never retried; tie resolution was arbitrary (86 of 203 right, now
+  203 of 203); the flag join was O(requests x events). Verified on copies of the live database:
+  counts equal an independent survey (20,002 requests, 21,981 tool calls), a repeat ingest reads
+  0 files, `state_at` at the log start gives the 2,089-key baseline and replaying 660 events
+  reproduces the current state, sessions between pushes get the right watermark, a foreground
+  `cgw watch` writes a run row and advances its heartbeat, transcripts are byte-identical. Not yet
+  observed: the heartbeat under systemd, which needs the merge and the deploy order in
+  `CLAUDE.local.md`.
