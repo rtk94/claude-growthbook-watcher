@@ -15,6 +15,7 @@ uv run cgw watch --once                          # one pass, print what changed,
 uv run cgw report                                # change timeline
 uv run cgw report -v --key 'flags.*' --since 24h # filtered, with attribution detail
 uv run cgw install-unit                          # write the systemd user unit (does not enable it)
+uv tool install --force --python 3.13 git+file://$PWD@main   # what the service runs; redo after merges
 uv run pytest -q                                 # test
 uv run ruff check . && uv run ruff format --check .   # lint
 systemctl --user status cgw                      # the installed service
@@ -87,6 +88,10 @@ systemctl --user status cgw                      # the installed service
   effective database path so the service cannot write one database while `cgw report` reads
   another. Units carry a marker line: one we wrote is replaced, one we did not is never touched
   without `--force`. Customise with a drop-in (`systemctl --user edit cgw`), not in place.
+  The unit runs whichever `cgw` ran `install-unit`, so run it from a `uv tool install` of `main`,
+  never from this checkout: the checkout's `.venv` is an editable install, so a restart would run
+  whatever branch is checked out, and a feature branch's schema migration would leave `main`'s code
+  refusing the live database.
   `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME`; the other way round, every
   test that passed a temporary directory wrote into the real unit directory.
 - Later stages: per-session metrics from transcripts, flag-string diffs between Claude Code
