@@ -4,9 +4,9 @@ import json
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from claude_growthbook_watcher.flagstate import coverage, state_at
 
 from claude_growthbook_watcher.diff import MISSING, diff_states
+from claude_growthbook_watcher.flagstate import coverage, state_at
 from claude_growthbook_watcher.store import Event, Store
 from claude_growthbook_watcher.times import utc_iso
 
@@ -18,7 +18,9 @@ from claude_growthbook_watcher.times import utc_iso
 # order, and returns one of before_log / observed / gap_quiet / gap_changed / down.
 # ADR reading: a gap is "quiet" only when the next run's startup_flag_events is 0; NULL (the run
 # crashed before recording it) is not evidence of quiet, so it reads as gap_changed.
-# ADR reading: the observed window is inclusive at both ends: [started_at, alive_at + 120 s].
+# ADR reading: the observed window is inclusive at both ends. The 120 s grace after `alive_at`
+# applies to the latest run only (its next heartbeat may just be late); a run that has a later
+# run is observed only up to its own `alive_at`, and unknown time is never observed.
 
 
 def ev(id, key, old, new, ts="2026-12-10T07:00:00.000000+00:00"):
@@ -198,15 +200,17 @@ class TestCoverage:
 
     def test_the_gap_edges(self):
         runs = [run(0, 600), run(2000, 2600, startup=0)]
-        assert coverage(at(720), runs) == "observed"
-        assert coverage(at(720, 1), runs) == "gap_quiet"
+        assert coverage(at(600), runs) == "observed"
+        assert coverage(at(600, 1), runs) == "gap_quiet"
+        assert coverage(at(720), runs) == "gap_quiet"
         assert coverage(at(2000, -1), runs) == "gap_quiet"
         assert coverage(at(2000), runs) == "observed"
 
     def test_a_crashed_run_with_a_stale_alive_at(self):
         # Run 1 died at ~600 (alive_at never advanced); run 2 began at 5000 and found changes.
         runs = [run(0, 600), run(5000, 5100, startup=2)]
-        assert coverage(at(650), runs) == "observed"
+        assert coverage(at(600), runs) == "observed"
+        assert coverage(at(650), runs) == "gap_changed"  # no grace once a later run exists
         assert coverage(at(3000), runs) == "gap_changed"
         assert coverage(at(5050), runs) == "observed"
 
@@ -223,10 +227,17 @@ class TestCoverage:
         runs = [run(2000, 2600, startup=0), run(0, 600)]
         assert coverage(at(1000), runs) == "gap_quiet"
 
-    def test_a_restart_inside_the_grace_of_a_crashed_run_leaves_no_gap(self):
+    def test_a_restart_soon_after_a_crash_still_has_a_gap_back_to_the_last_heartbeat(self):
         runs = [run(0, 600), run(650, 700, startup=5)]
-        assert coverage(at(640), runs) == "observed"
+        assert coverage(at(600), runs) == "observed"
+        assert coverage(at(640), runs) == "gap_changed"
         assert coverage(at(680), runs) == "observed"
+
+    def test_the_grace_belongs_to_the_latest_run_only(self):
+        runs = [run(0, 600), run(2000, 2600)]
+        assert coverage(at(700), runs) == "gap_quiet"
+        assert coverage(at(2720), runs) == "observed"
+        assert coverage(at(2720, 1), runs) == "down"
 
     def test_works_with_json_round_tripped_rows(self):
         rows = json.loads(json.dumps([run(0, 600)]))

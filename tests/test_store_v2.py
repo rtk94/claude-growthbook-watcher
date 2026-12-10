@@ -43,13 +43,13 @@ def db(tmp_path):
     return tmp_path / "cgw.db"
 
 
-def test_schema_version_is_2():
-    assert SCHEMA_VERSION == 2
+def test_schema_version_is_at_least_2():
+    assert SCHEMA_VERSION >= 2
 
 
 def test_fresh_database_has_the_v2_tables(db):
     with Store(db) as store:
-        assert store.schema_version() == 2
+        assert store.schema_version() == SCHEMA_VERSION
     names = {r["name"] for r in rows(db, "SELECT name FROM sqlite_master WHERE type='table'")}
     assert {
         "sessions",
@@ -81,7 +81,7 @@ class TestMigrationFromV1:
     def test_keeps_state_events_and_meta(self, db):
         self.build_v1(db)
         with Store(db) as store:
-            assert store.schema_version() == 2
+            assert store.schema_version() == SCHEMA_VERSION
             assert store.load_state("flags") == {"flags.a": True}
             assert store.get_marker("seen.flags") == "1"
             (event,) = store.query_events()
@@ -94,7 +94,7 @@ class TestMigrationFromV1:
         with Store(db):
             pass
         with Store(db) as store:
-            assert store.schema_version() == 2
+            assert store.schema_version() == SCHEMA_VERSION
             assert len(store.query_events()) == 1
 
     def test_a_v1_reader_style_query_still_works_on_the_migrated_db(self, db):

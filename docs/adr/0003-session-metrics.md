@@ -451,3 +451,6 @@ watermark); per-session totals are off by about 1%. Planned for stage B: keep th
 alternatives in a small side table and resolve them after each ingest in favour of the session
 whose earliest record is earliest, which stays order-independent because it runs once all copies
 are in.
+
+*Resolved in stage B:* tied alternatives are kept in `tie_alternatives` and resolved after every
+ingest. On the real tree all 203 tied request ids now belong to the earliest-started session.

@@ -129,12 +129,15 @@ class TestRequestsFlagged:
             (t("06:30:00"), 2, "observed"),
             (t("07:10:00"), 3, "observed"),
             (t("07:30:00"), 3, "observed"),  # a settings event is not a flag push
-            (t("12:02:00"), 3, "observed"),  # alive_at + 120 s, inclusive
-            (t("12:02:00", 1), 3, "gap_quiet"),
+            (t("12:00:00"), 3, "observed"),  # alive_at, inclusive; no grace: a later run exists
+            (t("12:00:00", 1), 3, "gap_quiet"),
+            (t("12:02:00"), 3, "gap_quiet"),
             (t("12:30:00"), 3, "gap_quiet"),
             (t("12:59:59", 999999), 3, "gap_quiet"),
             (t("13:00:00"), 3, "observed"),  # exactly the second run's start
-            (t("13:32:00"), 3, "observed"),
+            (t("13:30:00"), 3, "observed"),
+            (t("13:30:00", 1), None, "gap_changed"),  # run 2 has a later run: no grace
+            (t("13:32:00"), None, "gap_changed"),
             (t("14:00:00"), None, "gap_changed"),
             (t("15:00:05"), 6, "observed"),
             (t("15:32:00"), 6, "observed"),
@@ -180,7 +183,9 @@ class TestRequestsFlagged:
         conn.commit()
         conn.close()
         (row,) = view(db, "SELECT flags_wm, coverage FROM requests_flagged")
-        assert (row["flags_wm"], row["coverage"]) == (6, "gap_quiet")
+        # Quiet gap: the state is unchanged, so 14:00 sees watermark 3; events 5 and 6 are real
+        # pushes after the restart.
+        assert (row["flags_wm"], row["coverage"]) == (3, "gap_quiet")
 
     def test_readable_through_a_read_only_store(self, db):
         put(db, [req("m1", "s", t("10:00:00"))])
@@ -230,9 +235,9 @@ class TestSessionMetrics:
         assert self.session(db, "p")["flag_passes_during"] == 1  # ids 1 and 2 share a ts
 
     def test_a_settled_time_that_falls_in_a_gap_has_no_watermark(self, db):
-        # 13:31:30 is observed (run alive 13:30 + 120 s); 13:32:30 is in the gap before run 3,
+        # 13:29:30 is observed (run 2 alive until 13:30); 13:30:30 is in the gap before run 3,
         # whose startup pass found changes.
-        put(db, [req("m1", "g", t("13:31:30")), req("m2", "g", t("13:40:00"))])
+        put(db, [req("m1", "g", t("13:29:30")), req("m2", "g", t("13:40:00"))])
         row = self.session(db, "g")
         assert (row["flags_wm_start"], row["flags_wm_settled"]) == (3, None)
 

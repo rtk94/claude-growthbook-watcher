@@ -11,7 +11,7 @@ from test_watch import FETCH_A, FETCH_B, write_flags, write_settings
 
 from claude_growthbook_watcher.sources import resolve_sources
 from claude_growthbook_watcher.store import Store
-from claude_growthbook_watcher.watch import Collector, watch_loop
+from claude_growthbook_watcher.watch import Collector, _Heartbeat, watch_loop
 
 # ADR reading: `watch_loop(collector, ..., heartbeat_interval=60.0)` inserts a `collector_runs`
 # row before the startup pass (alive_at == started_at), sets `startup_flag_events` to the number
@@ -64,17 +64,71 @@ def run_loop(collector, seconds, **kw):
     watch_loop(collector, debounce=0.05, stop=stop, **kw)
 
 
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+class FakeStore:
+    """Just enough of Store for the run row and heartbeat; no database, no threads."""
+
+    def __init__(self, *, fail_start=0):
+        self.fail_start = fail_start
+        self.start_calls = 0
+        self.beats = []
+        self.counts = []
+        self.events = 0
+
+    def start_run(self):
+        self.start_calls += 1
+        if self.start_calls <= self.fail_start:
+            raise sqlite3.OperationalError("database is locked")
+        return 7
+
+    def heartbeat(self, run_id):
+        self.beats.append(run_id)
+
+    def latest_event_id(self):
+        return self.events
+
+    def set_startup_flag_events(self, run_id, count):
+        self.counts.append((run_id, count))
+
+    def count_flag_events_after(self, event_id):
+        return 0
+
+
+class FakeCollector:
+    def __init__(self, store):
+        self.store = store
+        self.last_skipped = frozenset()
+
+    def collect_all(self, startup=False):
+        return 0
+
+    def should_retry(self):
+        return False
+
+
 class TestRunRow:
+    """Direct tests of the loop's `_Heartbeat`: no wall-clock timers."""
+
+    def beat(self, collector, **kw):
+        return _Heartbeat(collector, 60, **kw)
+
     def test_a_fresh_start_writes_one_run_row(self, collector, db):
         before = datetime.now(UTC)
-        run_loop(collector, 0.5, heartbeat_interval=60)
+        self.beat(collector)
         (row,) = runs(db)
         assert before <= parse(row["started_at"]) <= datetime.now(UTC)
         assert row["reconstructed"] == 0
-        assert row["alive_at"] >= row["started_at"]
+        assert row["alive_at"] == row["started_at"]
 
     def test_timestamps_use_the_one_stored_format(self, collector, db):
-        run_loop(collector, 0.4, heartbeat_interval=60)
+        self.beat(collector)
         (row,) = runs(db)
         for value in (row["started_at"], row["alive_at"]):
             assert value.endswith("+00:00") and len(value) == len(
@@ -82,19 +136,19 @@ class TestRunRow:
             )
 
     def test_the_first_ever_pass_counts_no_flag_events(self, collector, db):
-        run_loop(collector, 0.4, heartbeat_interval=60)
+        self.beat(collector).startup_pass()
         assert runs(db)[0]["startup_flag_events"] == 0
 
     def test_flag_changes_found_at_startup_are_counted(self, collector, home, db):
         collector.collect_all(startup=True)
         write_flags(home, {"tengu_a": True, "tengu_b": 1}, FETCH_B)  # while the service was down
-        run_loop(collector, 0.5, heartbeat_interval=60)
+        self.beat(collector).startup_pass()
         assert runs(db)[0]["startup_flag_events"] == 2
 
     def test_settings_changes_at_startup_do_not_count_as_flag_events(self, collector, home, db):
         collector.collect_all(startup=True)
         write_settings(home, {"model": "claude-opus-5"})
-        run_loop(collector, 0.5, heartbeat_interval=60)
+        self.beat(collector).startup_pass()
         assert runs(db)[0]["startup_flag_events"] == 0
         assert [e.key for e in collector.store.query_events()] == ["model"]
 
@@ -103,15 +157,16 @@ class TestRunRow:
             raise RuntimeError("boom")
 
         monkeypatch.setattr(collector, "collect_all", explode)
-        run_loop(collector, 0.4, heartbeat_interval=60)
+        self.beat(collector).startup_pass()
         (row,) = runs(db)
         assert row["startup_flag_events"] is None
 
     def test_a_restart_adds_a_second_row_and_freezes_the_first(self, collector, db):
-        run_loop(collector, 0.5, heartbeat_interval=0.1)
+        first_beat = self.beat(collector)
+        first_beat.startup_pass()
         first = runs(db)[0]
-        time.sleep(0.3)
-        run_loop(collector, 0.5, heartbeat_interval=0.1)
+        time.sleep(0.01)
+        self.beat(collector).startup_pass()
         one, two = runs(db)
         assert one == first
         assert two["id"] > one["id"] and two["started_at"] > one["alive_at"]
@@ -120,93 +175,133 @@ class TestRunRow:
     def test_a_restart_from_another_process_is_a_second_row_too(self, home, db):
         for _ in range(2):
             with Store(db) as store:
-                run_loop(
-                    Collector(store=store, sources=resolve_sources(home=home), home=home),
-                    0.4,
-                    heartbeat_interval=60,
+                _Heartbeat(
+                    Collector(store=store, sources=resolve_sources(home=home), home=home), 60
                 )
         assert len(runs(db)) == 2
 
 
-class TestHeartbeat:
-    def test_alive_at_advances_while_the_loop_runs(self, collector, db):
-        run_loop(collector, 1.2, heartbeat_interval=0.2)
-        (row,) = runs(db)
-        assert (parse(row["alive_at"]) - parse(row["started_at"])).total_seconds() >= 0.6
+class TestStartupCountWhenFlagsWereSkipped:
+    def test_a_skipped_flags_source_leaves_the_count_unknown(self, collector, home, db):
+        collector.collect_all(startup=True)  # baseline
+        (home / ".claude.json").write_text("{ half written")
+        beat = _Heartbeat(collector, 60)
+        beat.startup_pass()
+        assert runs(db)[0]["startup_flag_events"] is None
 
-    def test_alive_at_is_visible_while_the_loop_is_still_running(self, collector, db):
-        seen = []
-        stop = threading.Event()
-
-        def watcher():
-            time.sleep(0.5)
-            seen.append(runs(db)[0]["alive_at"])
-            time.sleep(0.6)
-            seen.append(runs(db)[0]["alive_at"])
-            stop.set()
-
-        thread = threading.Thread(target=watcher)
-        thread.start()
-        watch_loop(collector, debounce=0.05, stop=stop, heartbeat_interval=0.1)
-        thread.join(timeout=5)
-        assert seen[1] > seen[0]
-
-    def test_the_default_interval_does_not_heartbeat_within_a_second(self, collector, db):
-        run_loop(collector, 0.8)
-        (row,) = runs(db)
-        assert row["alive_at"] == row["started_at"]
-
-    def test_only_the_loops_own_run_is_updated(self, collector, db):
-        run_loop(collector, 0.3, heartbeat_interval=60)
-        first = runs(db)[0]
-        run_loop(collector, 0.8, heartbeat_interval=0.1)
-        assert runs(db)[0] == first
-
-    def test_a_failing_heartbeat_does_not_kill_the_loop_or_stop_collection(
-        self, collector, home, monkeypatch, db
-    ):
+    def test_a_later_pass_that_reads_flags_sets_the_count(self, collector, home, db):
         collector.collect_all(startup=True)
+        (home / ".claude.json").write_text("{ half written")
+        beat = _Heartbeat(collector, 60)
+        beat.startup_pass()
+        write_flags(home, {"tengu_a": True}, FETCH_B)
+        collector.collect_all()
+        beat.after_pass(ok=True)
+        assert runs(db)[0]["startup_flag_events"] == 1
 
-        def explode(*_a, **_k):
+    def test_a_later_pass_that_skips_again_leaves_it_unknown(self, collector, home, db):
+        collector.collect_all(startup=True)
+        (home / ".claude.json").write_text("{ half written")
+        beat = _Heartbeat(collector, 60)
+        beat.startup_pass()
+        collector.collect_all()
+        beat.after_pass(ok=True)
+        assert runs(db)[0]["startup_flag_events"] is None
+
+    def test_the_count_is_set_once(self, collector, home, db):
+        collector.collect_all(startup=True)
+        (home / ".claude.json").write_text("{ half written")
+        beat = _Heartbeat(collector, 60)
+        beat.startup_pass()
+        write_flags(home, {"tengu_a": True}, FETCH_B)
+        collector.collect_all()
+        beat.after_pass(ok=True)
+        write_flags(home, {"tengu_a": False}, FETCH_B + 1)
+        collector.collect_all()
+        beat.after_pass(ok=True)
+        assert runs(db)[0]["startup_flag_events"] == 1
+
+
+class TestHeartbeat:
+    def test_alive_at_is_written_only_when_the_interval_has_passed(self):
+        clock, store = FakeClock(), FakeStore()
+        beat = _Heartbeat(FakeCollector(store), 60, clock=clock)
+        clock.now += 59
+        beat.maybe()
+        assert store.beats == []
+        clock.now += 1
+        beat.maybe()
+        assert store.beats == [7]
+        beat.maybe()
+        assert store.beats == [7]  # the interval restarts from the beat
+        clock.now += 60
+        beat.maybe()
+        assert store.beats == [7, 7]
+
+    def test_a_failing_heartbeat_raises_nothing_and_is_tried_again_next_interval(self):
+        clock, store = FakeClock(), FakeStore()
+
+        def explode(_run_id):
             raise sqlite3.OperationalError("database is locked")
 
-        monkeypatch.setattr(collector.store, "heartbeat", explode)
-        stop = threading.Event()
+        store.heartbeat = explode
+        beat = _Heartbeat(FakeCollector(store), 60, clock=clock)
+        clock.now += 60
+        beat.maybe()  # must not raise
 
-        def writer():
-            time.sleep(0.3)
-            write_flags(home, {"tengu_a": True}, FETCH_B)
-            time.sleep(0.8)
-            stop.set()
+    def test_a_failed_start_run_does_not_raise(self):
+        store = FakeStore(fail_start=1)
+        beat = _Heartbeat(FakeCollector(store), 60, clock=FakeClock())
+        assert beat.run_id is None
+        beat.startup_pass()  # no run row: nothing to record, and no crash
 
-        thread = threading.Thread(target=writer)
-        thread.start()
-        watch_loop(collector, debounce=0.05, stop=stop, heartbeat_interval=0.05)
-        thread.join(timeout=5)
-        assert [e.key for e in collector.store.query_events()] == ["flags.tengu_a"]
+    def test_a_failed_start_run_is_retried_from_the_heartbeat_tick(self):
+        clock, store = FakeClock(), FakeStore(fail_start=2)
+        beat = _Heartbeat(FakeCollector(store), 60, clock=clock)
+        clock.now += 60
+        beat.maybe()
+        assert beat.run_id is None and store.start_calls == 2 and store.beats == []
+        clock.now += 60
+        beat.maybe()
+        assert beat.run_id == 7 and store.start_calls == 3
+        clock.now += 60
+        beat.maybe()
+        assert store.beats == [7]
 
-    def test_heartbeats_do_not_split_a_debounced_burst(self, collector, home):
-        collector.collect_all(startup=True)
-        stop = threading.Event()
+    def test_no_retry_before_the_interval(self):
+        clock, store = FakeClock(), FakeStore(fail_start=1)
+        beat = _Heartbeat(FakeCollector(store), 60, clock=clock)
+        clock.now += 30
+        beat.maybe()
+        assert store.start_calls == 1
 
-        def burst():
-            time.sleep(0.3)
-            for n in range(6):
-                write_flags(home, {"tengu_a": True, "tengu_b": n}, FETCH_B + n)
-                time.sleep(0.05)
-            time.sleep(1.2)
-            stop.set()
+    def test_a_late_run_row_does_not_claim_a_startup_count(self):
+        clock, store = FakeClock(), FakeStore(fail_start=1)
+        beat = _Heartbeat(FakeCollector(store), 60, clock=clock)
+        beat.startup_pass()
+        clock.now += 60
+        beat.maybe()
+        beat.after_pass(ok=True)
+        assert store.counts == []
 
-        thread = threading.Thread(target=burst)
-        thread.start()
-        watch_loop(collector, debounce=0.4, stop=stop, heartbeat_interval=0.05)
-        thread.join(timeout=5)
-        events = collector.store.query_events()
-        assert sorted(e.key for e in events) == ["flags.tengu_a", "flags.tengu_b"]
-        assert len({e.ts for e in events}) == 1
 
-    def test_heartbeats_run_on_the_loop_thread_only(self, collector, monkeypatch):
-        """A sqlite connection belongs to its creating thread: no timer thread may write."""
+class TestTheLoopEndToEnd:
+    def test_startup_retry_run_row_and_heartbeats_on_the_loop_thread(
+        self, collector, monkeypatch, db
+    ):
+        from claude_growthbook_watcher import watch as watch_module
+        from claude_growthbook_watcher.sources import SourceUnavailable
+
+        real = watch_module.read_json
+        failed = []
+
+        def flaky(path):
+            if path.name == ".claude.json" and not failed:  # the flags file, once, at startup
+                failed.append(path)
+                raise SourceUnavailable("mid-rename")
+            return real(path)
+
+        monkeypatch.setattr(watch_module, "read_json", flaky)
         threads = set()
         original = collector.store.heartbeat
 
@@ -215,8 +310,44 @@ class TestHeartbeat:
             return original(*args, **kwargs)
 
         monkeypatch.setattr(collector.store, "heartbeat", spy)
-        run_loop(collector, 0.8, heartbeat_interval=0.1)
+        run_loop(collector, 0.7, heartbeat_interval=0.1)
+        (row,) = runs(db)
+        assert row["startup_flag_events"] == 0  # the retry read flags; not left unknown
+        assert row["alive_at"] > row["started_at"]
         assert threads == {threading.current_thread()}
+
+    def test_failing_run_row_and_heartbeat_do_not_stop_collection(
+        self, collector, home, monkeypatch, db
+    ):
+        collector.collect_all(startup=True)
+        real_start = collector.store.start_run
+        attempts = []
+
+        def flaky_start():
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_start()
+
+        def explode(*_a, **_k):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(collector.store, "start_run", flaky_start)
+        monkeypatch.setattr(collector.store, "heartbeat", explode)
+        stop = threading.Event()
+
+        def writer():
+            time.sleep(0.3)
+            write_flags(home, {"tengu_a": True}, FETCH_B)
+            time.sleep(0.7)
+            stop.set()
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        watch_loop(collector, debounce=0.05, stop=stop, heartbeat_interval=0.1)
+        thread.join(timeout=5)
+        assert [e.key for e in collector.store.query_events()] == ["flags.tengu_a"]
+        assert len(runs(db)) == 1  # the retry from the tick created it
 
 
 class TestSeededRun:
@@ -237,14 +368,51 @@ class TestSeededRun:
 
     def test_a_v1_database_gets_one_reconstructed_run(self, db):
         self.build_v1(db)
-        before = datetime.now(UTC)
         with Store(db):
             pass
         (row,) = runs(db)
         assert row["reconstructed"] == 1
         assert row["started_at"] == SEED_AT
-        assert before <= parse(row["alive_at"]) <= datetime.now(UTC)
+        # The newest evidence the old collector was alive (flags.b's state stamp), not the
+        # migration time: nothing shows it ran after that.
+        assert row["alive_at"] == "2026-12-10T08:00:00.000000+00:00"
         assert row["startup_flag_events"] is None
+
+    @pytest.mark.parametrize(
+        ("extra", "expected"),
+        [
+            (
+                (
+                    "INSERT INTO events (ts, source, key, attribution) VALUES"
+                    " ('2026-12-10T09:00:00.500000+00:00', 'flags', 'flags.a', 'server')",
+                ),
+                "2026-12-10T09:00:00.500000+00:00",
+            ),
+            (
+                ("INSERT INTO meta VALUES ('seen.settings', '2026-12-10T09:30:00.250000+00:00')",),
+                "2026-12-10T09:30:00.250000+00:00",
+            ),
+            (
+                # 2026-12-10T10:15:00Z in epoch milliseconds
+                ("INSERT INTO meta VALUES ('fetched_ms.flags', '1796897700000')",),
+                None,  # computed below
+            ),
+            (
+                (
+                    "INSERT INTO state VALUES"
+                    " ('settings', 'model', '1', '2026-12-10T11:00:00+00:00')",
+                ),
+                "2026-12-10T11:00:00.000000+00:00",
+            ),
+        ],
+    )
+    def test_alive_at_is_the_newest_evidence_of_any_kind(self, db, extra, expected):
+        self.build_v1(db, extra=extra)
+        if expected is None:
+            expected = datetime.fromtimestamp(1796897700, tz=UTC).isoformat(timespec="microseconds")
+        with Store(db):
+            pass
+        assert runs(db)[0]["alive_at"] == expected
 
     def test_the_run_starts_at_the_earliest_flag_state_not_a_settings_one(self, db):
         self.build_v1(

@@ -112,6 +112,7 @@ def _ingest(store: Store, projects_dir: Path, *, full: bool, chunk_rows: int) ->
     store.mark_files_missing(
         [p for p, row in known.items() if p not in seen and not row["missing_since"]]
     )
+    store.resolve_ties()
     stats.ties = store.tally.ties - ties0
     stats.moved = store.tally.moved - moved0
     return stats

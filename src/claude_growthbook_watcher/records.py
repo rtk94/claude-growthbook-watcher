@@ -289,8 +289,18 @@ def _system(record: dict, facts: Facts) -> None:
         )
     elif subtype == "model_refusal_fallback":
         kind, data = "refusal_fallback", None
+    elif subtype == "model_refusal_no_fallback":
+        # Enum fields only: apiRefusalExplanation and content are free text, requestId and
+        # refusedUserMessageUuid are links into text we do not keep.
+        kind, data = (
+            "refusal_no_fallback",
+            {
+                "apiRefusalCategory": _enum(record.get("apiRefusalCategory")),
+                "originalModel": _enum(record.get("originalModel")),
+            },
+        )
     else:
-        return  # includes model_refusal_no_fallback: the ADR counts fallbacks only
+        return
     uuid, session = _text(record.get("uuid")), _text(record.get("sessionId"))
     ts = _ts(record.get("timestamp"))
     if uuid is None or session is None or ts is None:

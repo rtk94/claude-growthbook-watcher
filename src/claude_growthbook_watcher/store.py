@@ -17,8 +17,9 @@ from .diff import MISSING, Change
 from .records import Facts
 from .sqlite_setup import connect_reader, connect_writer, write
 from .times import utc_iso
+from .views import statements as _view_statements
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # One tuple of statements per schema version, all above the version found run inside one
 # transaction. Not executescript(): pysqlite commits any open transaction before running a script,
@@ -112,7 +113,28 @@ _V2 = (
     """,
 )
 
-_MIGRATIONS = (_V1, _V2)
+
+# Stage B: tie side table, flag-join views and (in `_migrate`) the seeded run.
+# Tied copies (ADR 0003, "Known limitation"): every session that holds a copy of a key at the
+# stored row's ts, with the copy itself, so the earliest-starting session can be given the row after
+# an ingest without re-reading any transcript. `row_json` is the table's columns: ids, enums and
+# numbers, never text.
+_V3 = (
+    # An index for the watermark lookup in the views: newest flag event at or before a time.
+    "CREATE INDEX IF NOT EXISTS events_flags_ts ON events (source, ts, id)",
+    # Ties already stored by a version 2 build were never settled and incremental ingest would
+    # never re-read them: forget the offsets so the next ingest does (it is idempotent).
+    "UPDATE transcript_files SET offset = 0, size = NULL, mtime_ns = NULL",
+    """
+    CREATE TABLE IF NOT EXISTS tie_alternatives (
+        tbl TEXT NOT NULL, key TEXT NOT NULL, session_id TEXT NOT NULL, ts TEXT NOT NULL,
+        row_json TEXT NOT NULL, PRIMARY KEY (tbl, key, session_id)
+    ) WITHOUT ROWID
+    """,
+    *_view_statements(),
+)
+
+_MIGRATIONS = (_V1, _V2, _V3)
 
 # Ownership upserts (ADR 0003 section 2): the stored row is replaced, whole, only by a copy with a
 # strictly earlier ts, or the same ts and a smaller session id. Order-independent and idempotent.
@@ -247,6 +269,8 @@ class Store:
         self.path = Path(path)
         self.read_only = read_only
         self.tally = WriteTally()  # running totals over this connection's write_facts calls
+        # Owner of each tied-table row before this ingest touched it, so `moved` counts net changes.
+        self._owner_before: dict[tuple[str, str], str] = {}
         self._conn = connect_reader(self.path) if read_only else connect_writer(self.path)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -389,7 +413,13 @@ class Store:
                     written = max(conn.execute(_UPSERTS[table], _values(row, columns)).rowcount, 0)
                     changed += written
                     if before is not None:
-                        _tally(table, before, row, written, self.tally)
+                        _tally(table, before, row, self.tally)
+                        if table in _TIED_TABLES:
+                            _remember_tie(conn, table, columns, before, row)
+                            if written and before["session_id"] != row["session_id"]:
+                                self._owner_before.setdefault(
+                                    (table, row[_KEYS[table]]), before["session_id"]
+                                )
             for row in facts.sessions:
                 changed += max(
                     conn.execute(_SESSION_UPSERT, _values(row, _SESSION_COLUMNS)).rowcount, 0
@@ -438,12 +468,161 @@ class Store:
                 if version > found:
                     for statement in statements:
                         self._conn.execute(statement)
+                    if version == 3:
+                        self._seed_run()
             if found != SCHEMA_VERSION:
                 self._conn.execute(
                     "INSERT INTO meta (key, value) VALUES ('schema_version', ?) "
                     "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                     (str(SCHEMA_VERSION),),
                 )
+
+    def _seed_run(self) -> None:
+        """One reconstructed run from the earliest flag state to the newest sign of life.
+
+        Only when the database already has flag state and no runs: a database that never ran the
+        collector has nothing to reconstruct. Stamps with no zone are read as UTC.
+        """
+        if self._conn.execute("SELECT 1 FROM collector_runs LIMIT 1").fetchone():
+            return
+        stamps = [
+            row[0]
+            for row in self._conn.execute("SELECT updated_at FROM state WHERE source = 'flags'")
+        ]
+        if not stamps:
+            return
+        started = min(_aware(datetime.fromisoformat(stamp)) for stamp in stamps)
+        alive = max([started, *self._liveness_evidence()])
+        self._conn.execute(
+            "INSERT INTO collector_runs (started_at, alive_at, startup_flag_events, reconstructed)"
+            " VALUES (?, ?, NULL, 1)",
+            (utc_iso(started), utc_iso(alive)),
+        )
+
+    def _liveness_evidence(self) -> list[datetime]:
+        """Times at which the old collector demonstrably wrote something: state stamps, the
+        ``seen.*`` markers, fetch times it recorded, and the newest event."""
+        found: list[datetime] = []
+        queries = (
+            "SELECT updated_at FROM state",
+            "SELECT value FROM meta WHERE key LIKE 'seen.%'",
+            "SELECT MAX(ts) FROM events",
+        )
+        for query in queries:
+            for (text,) in self._conn.execute(query):
+                try:
+                    found.append(_aware(datetime.fromisoformat(text)))
+                except (TypeError, ValueError):
+                    continue
+        for (text,) in self._conn.execute("SELECT value FROM meta WHERE key LIKE 'fetched_ms.%'"):
+            try:
+                found.append(datetime.fromtimestamp(int(text) / 1000, tz=UTC))
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
+        return found
+
+    def rows(self, sql: str, params: Sequence[Any] = ()) -> list[sqlite3.Row]:
+        """A read query, for the report layer."""
+        return self._conn.execute(sql, params).fetchall()
+
+    def start_run(self) -> int:
+        """Record that a collector started; returns the run id for ``heartbeat``."""
+        now = utc_iso(datetime.now(UTC))
+        with write(self._conn) as conn:
+            cursor = conn.execute(
+                "INSERT INTO collector_runs (started_at, alive_at) VALUES (?, ?)", (now, now)
+            )
+        return int(cursor.lastrowid)
+
+    def heartbeat(self, run_id: int) -> None:
+        with write(self._conn) as conn:
+            conn.execute(
+                "UPDATE collector_runs SET alive_at = ? WHERE id = ?",
+                (utc_iso(datetime.now(UTC)), run_id),
+            )
+
+    def set_startup_flag_events(self, run_id: int, count: int) -> None:
+        with write(self._conn) as conn:
+            conn.execute(
+                "UPDATE collector_runs SET startup_flag_events = ? WHERE id = ?", (count, run_id)
+            )
+
+    def count_flag_events_after(self, event_id: int) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM events WHERE source = 'flags' AND id > ?", (event_id,)
+        ).fetchone()
+        return int(row[0])
+
+    def resolve_ties(self) -> int:
+        """Give every tied copy to the session whose earliest record is earliest.
+
+        Run after an ingest, once all copies are in, so the result does not depend on the order
+        they arrived. A session's start is the earliest ts over what it owns and what it tied for;
+        equal starts go to the smaller session id. Returns the rows moved.
+        """
+        moved = 0
+        with write(self._conn) as conn:
+            for table, key in _KEYS.items():
+                if table not in _TIED_TABLES:
+                    continue
+                # A strictly earlier copy displaced the tie: those alternatives no longer apply.
+                conn.execute(
+                    "DELETE FROM tie_alternatives WHERE tbl = ? AND NOT EXISTS ("
+                    f"SELECT 1 FROM {table} t WHERE t.{key} = tie_alternatives.key"
+                    " AND t.ts = tie_alternatives.ts)",
+                    (table,),
+                )
+            alternatives = conn.execute(
+                "SELECT tbl, key, session_id, row_json FROM tie_alternatives"
+            ).fetchall()
+            sessions = sorted({row["session_id"] for row in alternatives})
+            start: dict[str, str] = {}
+            for i in range(0, len(sessions), 400):
+                chunk = sessions[i : i + 400]
+                marks = ", ".join("?" * len(chunk))
+                union = " UNION ALL ".join(
+                    f"SELECT session_id, ts FROM {t}" for t in (*_TIED_TABLES, "tie_alternatives")
+                )
+                for row in conn.execute(
+                    f"SELECT session_id, MIN(ts) AS ts FROM ({union}) "
+                    f"WHERE session_id IN ({marks}) GROUP BY session_id",
+                    chunk,
+                ):
+                    start[row["session_id"]] = row["ts"]
+            groups: dict[tuple[str, str], dict[str, str]] = {}
+            for row in alternatives:
+                groups.setdefault((row["tbl"], row["key"]), {})[row["session_id"]] = row["row_json"]
+            for (table, key), copies in sorted(groups.items()):
+                if len(copies) < 2:
+                    continue
+                winner = min(copies, key=lambda s: (start[s], s))
+                columns = _TIED_TABLES[table]
+                owner = conn.execute(
+                    f"SELECT session_id FROM {table} WHERE {_KEYS[table]} = ?", (key,)
+                ).fetchone()
+                if owner is None or owner["session_id"] == winner:
+                    continue
+                self._owner_before.setdefault((table, key), owner["session_id"])
+                copy = json.loads(copies[winner])
+                updates = ", ".join(f"{c} = ?" for c in columns if c != _KEYS[table])
+                conn.execute(
+                    f"UPDATE {table} SET {updates} WHERE {_KEYS[table]} = ?",
+                    [copy[c] for c in columns if c != _KEYS[table]] + [key],
+                )
+                moved += 1
+            # Net moves: a row handed to another session by the upsert rule and handed back here
+            # is not a move, and one that changed hands twice is one.
+            net = sum(
+                1
+                for (table, key), first in self._owner_before.items()
+                if conn.execute(
+                    f"SELECT session_id FROM {table} WHERE {_KEYS[table]} = ?", (key,)
+                ).fetchone()["session_id"]
+                != first
+            )
+            self._owner_before.clear()
+        self.tally.moved += net
+        return net
 
     def _check_version(self, found: int | None = None) -> None:
         found = self.schema_version() if found is None else found
@@ -517,6 +696,11 @@ class Store:
         )
 
 
+_TIED_TABLES = {
+    "requests": _REQUEST_COLUMNS,
+    "tool_calls": _TOOL_CALL_COLUMNS,
+    "marks": _MARK_COLUMNS,
+}
 _KEYS = {
     "requests": "message_id",
     "tool_calls": "tool_use_id",
@@ -524,14 +708,36 @@ _KEYS = {
     "tool_results": "tool_use_id",
 }
 _COLLISION_PROBES = {
-    "requests": "SELECT ts, session_id FROM requests WHERE message_id = ?",
-    "tool_calls": "SELECT ts, session_id FROM tool_calls WHERE tool_use_id = ?",
-    "marks": "SELECT ts, session_id FROM marks WHERE uuid = ?",
+    "requests": "SELECT * FROM requests WHERE message_id = ?",
+    "tool_calls": "SELECT * FROM tool_calls WHERE tool_use_id = ?",
+    "marks": "SELECT * FROM marks WHERE uuid = ?",
     "tool_results": "SELECT ts, is_error FROM tool_results WHERE tool_use_id = ?",
 }
 
 
-def _tally(table: str, stored: sqlite3.Row, row: dict, written: int, tally: WriteTally) -> None:
+def _remember_tie(
+    conn: sqlite3.Connection,
+    table: str,
+    columns: Sequence[str],
+    stored: sqlite3.Row,
+    incoming: dict[str, Any],
+) -> None:
+    """Keep both copies when two sessions hold the same key at the same ts."""
+    if stored["session_id"] == incoming["session_id"] or stored["ts"] != incoming["ts"]:
+        return
+    key = incoming[_KEYS[table]]
+    for copy in (
+        {c: stored[c] for c in columns},
+        dict(zip(columns, _values(incoming, columns), strict=True)),
+    ):
+        conn.execute(
+            "INSERT OR IGNORE INTO tie_alternatives (tbl, key, session_id, ts, row_json)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (table, key, copy["session_id"], copy["ts"], json.dumps(copy)),
+        )
+
+
+def _tally(table: str, stored: sqlite3.Row, row: dict, tally: WriteTally) -> None:
     if table == "tool_results":
         # No session id here: a tie is the same ts with a different outcome.
         tally.ties += stored["ts"] == row["ts"] and stored["is_error"] != row.get("is_error")
@@ -539,7 +745,10 @@ def _tally(table: str, stored: sqlite3.Row, row: dict, written: int, tally: Writ
     if stored["session_id"] == row["session_id"]:
         return
     tally.ties += stored["ts"] == row["ts"]
-    tally.moved += bool(written)
+
+
+def _aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
 
 
 def _values(row: dict[str, Any], columns: Sequence[str]) -> list[Any]:

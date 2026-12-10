@@ -8,6 +8,7 @@ so a burst is debounced into one pass over the final contents.
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -31,6 +32,10 @@ DEFAULT_DEBOUNCE = 1.0
 
 #: Used when inotify is unavailable.
 DEFAULT_POLL_INTERVAL = 5.0
+
+#: How often the run row's ``alive_at`` is advanced. Coverage trusts a run for twice this after
+#: its last heartbeat (``flagstate.GRACE``).
+DEFAULT_HEARTBEAT = 60.0
 
 #: Longest a tracked change may wait while other activity keeps arriving. The flag cache lives in
 #: $HOME, which is busy, so an unlucky stream of unrelated events must not defer a pass forever.
@@ -58,6 +63,9 @@ class Collector:
         #: Incremented once per pass, so tests (and the journal) can tell a pass that found
         #: nothing from a pass that never ran.
         self.passes = 0
+        #: Names of the sources the last pass could not read (missing, half-written, malformed).
+        self.last_skipped: frozenset[str] = frozenset()
+        self._skipped_now: set[str] = set()
         self._skipped = False
         self._retries = 0
 
@@ -65,7 +73,11 @@ class Collector:
         """Collect every source. Returns the number of events written."""
         self.passes += 1
         self._skipped = False
-        return sum(self.collect(source, startup=startup) for source in self.sources)
+        self._skipped_now = set()
+        try:
+            return sum(self.collect(source, startup=startup) for source in self.sources)
+        finally:
+            self.last_skipped = frozenset(self._skipped_now)
 
     def should_retry(self) -> bool:
         """Whether the last pass skipped a source and is worth repeating.
@@ -94,12 +106,14 @@ class Collector:
         except SourceUnavailable as exc:
             log.debug("skipping %s: %s", source.name, exc)
             self._skipped = True
+            self._skipped_now.add(source.name)
             return 0
         try:
             new_state = source.extract(doc)
         except MalformedSource as exc:
             log.warning("skipping %s, it looks half-written: %s", source.name, exc)
             self._skipped = True
+            self._skipped_now.add(source.name)
             return 0
 
         self._retries = 0
@@ -213,14 +227,20 @@ def watch_loop(
     stop: threading.Event | None = None,
     poll_interval: float = DEFAULT_POLL_INTERVAL,
     max_wait: float = DEFAULT_MAX_WAIT,
+    heartbeat_interval: float = DEFAULT_HEARTBEAT,
 ) -> None:
-    """Watch the sources until ``stop`` is set. Falls back to polling without inotify."""
+    """Watch the sources until ``stop`` is set. Falls back to polling without inotify.
+
+    Records a ``collector_runs`` row and advances its ``alive_at`` from this thread: a sqlite
+    connection belongs to the thread that made it, so no timer thread may write.
+    """
     stop = threading.Event() if stop is None else stop
+    beat = _Heartbeat(collector, heartbeat_interval)
     try:
         import inotify_simple
     except ImportError:  # pragma: no cover - inotify_simple is a declared dependency
         log.warning("inotify_simple unavailable, polling every %.1fs", poll_interval)
-        _poll_loop(collector, stop, poll_interval)
+        _poll_loop(collector, stop, poll_interval, beat)
         return
 
     flags = (
@@ -234,17 +254,19 @@ def watch_loop(
         _add_watches(notifier, collector, flags, watched)
         if not watched:
             log.warning("no source directory exists yet, polling every %.1fs", poll_interval)
-            _poll_loop(collector, stop, poll_interval)
+            _poll_loop(collector, stop, poll_interval, beat)
             return
 
         # One pass before waiting, so a change made while the service was down is recorded as the
         # gap it is. Without it `startup_gap` never fired in the service and such a change was
         # only picked up by the next unrelated write, then dated as if it had just happened.
-        _safely(lambda: collector.collect_all(startup=True))
+        beat.startup_pass()
 
-        pending_since: float | None = None
+        # A startup pass that had to skip a source is retried like any later pass.
+        pending_since: float | None = time.monotonic() if collector.should_retry() else None
         last_rewatch = time.monotonic()
         while not stop.is_set():
+            beat.maybe()
             # Wait a short tick so `stop` is honoured promptly; once a tracked file has been
             # touched, wait out the quiet period instead, so one burst becomes one pass.
             timeout_ms = int((debounce if pending_since else _IDLE_TICK) * 1000)
@@ -260,7 +282,7 @@ def watch_loop(
                 continue
             if pending_since:
                 pending_since = None
-                _safely(collector.collect_all)
+                beat.after_pass(ok=_safely(collector.collect_all))
                 if collector.should_retry():
                     # A source was unreadable, probably read mid-rename. Re-arm so this burst is
                     # tried again instead of waiting for the next unrelated write.
@@ -272,7 +294,7 @@ def watch_loop(
                 last_rewatch = now
                 collector.refresh_sources()
                 if _add_watches(notifier, collector, flags, watched):
-                    _safely(lambda: collector.collect_all(startup=True))
+                    beat.after_pass(ok=_safely(lambda: collector.collect_all(startup=True)))
 
 
 def _wanted_dirs(collector: Collector) -> int:
@@ -296,18 +318,99 @@ def _add_watches(notifier, collector: Collector, flags: int, watched: set[Path])
     return added
 
 
-def _poll_loop(collector: Collector, stop: threading.Event, interval: float) -> None:
+def _poll_loop(
+    collector: Collector, stop: threading.Event, interval: float, beat: "_Heartbeat"
+) -> None:
+    first = True
     while not stop.is_set():
-        _safely(collector.collect_all)
-        stop.wait(interval)
+        if first:
+            beat.startup_pass(startup=False)  # the polling loop never marked its first pass
+            first = False
+        else:
+            beat.after_pass(ok=_safely(collector.collect_all))
+        beat.maybe()
+        stop.wait(min(interval, beat.interval))
 
 
-def _safely(work) -> None:
-    """A collector crash must not kill the service: log it and keep watching."""
+class _Heartbeat:
+    """The loop's ``collector_runs`` row: opened at start, advanced every ``interval`` seconds.
+
+    Every database call is guarded: losing the run row or a heartbeat must never stop collection.
+    A failed ``start_run`` is retried from the heartbeat tick.
+    """
+
+    def __init__(
+        self, collector: Collector, interval: float, *, clock: Callable[[], float] = time.monotonic
+    ) -> None:
+        self.collector = collector
+        self.interval = interval
+        self._clock = clock
+        self.run_id: int | None = None
+        self._before: int | None = None  # event id the startup count is measured from, if owed
+        self._start_run()
+        self._last = clock()
+
+    def _start_run(self) -> None:
+        try:
+            self.run_id = self.collector.store.start_run()
+        except Exception:  # noqa: BLE001 - losing the run row must not stop collection
+            log.exception("could not record the collector run")
+
+    def startup_pass(self, *, startup: bool = True) -> None:
+        """The startup pass; the number of flag events it wrote goes on the run row.
+
+        The count stays unknown (NULL) while the flags source could not be read: a quiet count
+        would claim the gap before this run held no flag change. A later pass that does read flags
+        fills it in (``after_pass``), counting the events written since the run began.
+        """
+        store = self.collector.store
+        try:
+            before = store.latest_event_id()
+        except Exception:  # noqa: BLE001
+            log.exception("could not read the event log before the startup pass")
+            before = None
+        ok = _safely(lambda: self.collector.collect_all(startup=startup))
+        if self.run_id is None or before is None:
+            return  # nothing to record on, or nothing to measure from
+        self._before = before
+        self.after_pass(ok=ok)
+
+    def after_pass(self, *, ok: bool) -> None:
+        """Record the owed startup count once a pass has read the flags source."""
+        if self._before is None or self.run_id is None:
+            return
+        if not ok or "flags" in self.collector.last_skipped:
+            return
+        store = self.collector.store
+        try:
+            store.set_startup_flag_events(self.run_id, store.count_flag_events_after(self._before))
+        except Exception:  # noqa: BLE001
+            log.exception("could not record the startup pass result")
+            return
+        self._before = None
+
+    def maybe(self) -> None:
+        """Advance ``alive_at`` (or retry the run row) if the interval has passed. Never raises."""
+        now = self._clock()
+        if now - self._last < self.interval:
+            return
+        self._last = now
+        if self.run_id is None:
+            # A run row made late has no startup count: it would not describe the real start.
+            self._start_run()
+            self._before = None
+            return
+        _safely(lambda: self.collector.store.heartbeat(self.run_id))
+
+
+def _safely(work) -> bool:
+    """A collector crash must not kill the service: log it and keep watching. True if it ran."""
     try:
         work()
     except Exception:  # noqa: BLE001 - deliberate catch-all around one pass
         log.exception("collection pass failed")
+        return False
+    return True
 
 
 def _fetched_ms(doc: dict) -> int | None:
