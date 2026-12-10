@@ -2,8 +2,8 @@
 
 Watches Claude Code's server-pushed GrowthBook feature flags and the user's model/effort settings
 on this machine, logs every change with what most likely caused it, and collects data to infer what
-opaque flags (e.g. `tengu_velvet_hammer_*`) actually do. For Rich, who wants to know when Anthropic
-or an app silently changes how his sessions run. Goal metric: every change to a tracked key is
+opaque flags (e.g. `tengu_velvet_hammer_*`) actually do. For anyone who wants to know when Anthropic
+or an app silently changes how their sessions run. Goal metric: every change to a tracked key is
 logged within seconds, with an attribution, and nothing is missed while the service runs.
 
 ## Commands
@@ -26,8 +26,8 @@ systemctl --user status cgw                      # the installed service
   `cachedGrowthBookFeaturesAt` — epoch **milliseconds**, `cachedExperimentData`,
   `unpin*LaunchEffort` keys) and the user `settings.json` (`model`, `effortLevel`,
   `autoCompactWindow`, `switchModelsOnFlag`, the whole `modelSettings` subtree, and `env` names
-  matching `MODEL|EFFORT|THINK|BUDGET|REASON`). `~/.claude/settings.json` is a symlink into
-  `<dotfiles repo>`; resolve it. `cachedFeatureFlags` duplicates
+  matching `MODEL|EFFORT|THINK|BUDGET|REASON`). `~/.claude/settings.json` may be a symlink
+  (e.g. into a dotfiles repo); resolve it. `cachedFeatureFlags` duplicates
   `cachedGrowthBookFeatures` exactly, so only the latter is tracked, plus one synthetic
   `meta.mirror_diverged` boolean. See `docs/adr/0002-flattening-and-tracked-keys.md`.
 - **Collector** (`cgw watch`, systemd user service): inotify on each source's parent directory

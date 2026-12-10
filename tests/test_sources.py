@@ -68,7 +68,7 @@ class TestResolveSources:
         assert sources["flags"].path == tmp_path / ".claude.json"
 
     def test_a_symlinked_settings_file_is_resolved(self, tmp_path):
-        # ~/.claude/settings.json is a symlink into the claude-config repo; inotify must watch
+        # ~/.claude/settings.json is a symlink into a dotfiles repo; inotify must watch
         # the directory the writes actually land in, not the symlink's own directory.
         (tmp_path / ".claude").mkdir()
         (tmp_path / ".claude.json").write_text("{}")

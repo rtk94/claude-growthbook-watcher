@@ -37,8 +37,8 @@ def resolve_sources(home: Path | None = None) -> list[Source]:
     settings = base / ".claude" / "settings.json"
     return [
         Source(name=FLAGS, path=base / ".claude.json", extract=extract_flags),
-        # resolve() follows the symlink into claude-config, which is where writes land and so
-        # where inotify must watch. strict=False: the file may not exist yet.
+        # resolve() follows a symlink (e.g. into a dotfiles repo) to the real file, which is
+        # where writes land and so where inotify must watch. strict=False: it may not exist yet.
         Source(name=SETTINGS, path=settings.resolve(), extract=extract_settings),
     ]
 
