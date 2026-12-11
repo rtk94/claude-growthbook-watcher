@@ -1,6 +1,6 @@
 # 0007. `cgw impact`: before/after request metrics around a flag change, with its limits stated
 
-Date: 2026-12-11 · Status: proposed · Builds on [0003](0003-session-metrics.md), [0006](0006-per-client-flag-state.md) · Issue #2, #26
+Date: 2026-12-11 · Status: accepted · Builds on [0003](0003-session-metrics.md), [0006](0006-per-client-flag-state.md) · Issue #2, #26
 
 All times are UTC.
 
@@ -45,10 +45,11 @@ alone (21 so far) or from repeated groups with the same key set (not built in th
 A group is `suspect` when either holds:
 
 - it has 20 or more keys; or
-- at least half of its keys that also changed in another group of the same client kind within 7
-  days are reversals of that group (old and new swapped).
+- it shares at least 3 keys with another group of the same client kind within 7 days (either
+  side), and at least half of those shared keys are exact swaps (old and new exchanged,
+  compared type-strictly). The minimum of 3 keeps a one-key flip-flop from marking itself.
 
-Both thresholds are guesses from one log; they are constants in one place, and the ADR does not
+All thresholds are guesses from one log; they are constants in one place, and the ADR does not
 claim they are tuned. `suspect` groups are skipped unless `--include-suspect`, and are listed with
 the reason. #26 (a salted account fingerprint in the profile) replaces this heuristic: once a pass
 carries an account, a switch is a `profile_start` and never reaches `server`. Passes before the
