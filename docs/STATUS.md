@@ -186,3 +186,25 @@
   `session_start` (launch 80 s before, first prompt 33 s after), while a control and an
   edit-then-launch shape resolve to nothing. Deployed at `cbc7f30`: the `prompts` baseline holds 4
   counts and wrote no events. Not yet seen live: a real `prompt` or `session_start`.
+- 2026-12-11: per-client flag state (ADR 0006, #19; branch `feat/per-client-flag-state`). Each flag
+  pass gets a writer profile, meaning a client kind from a fixed 12-flag signature (velvet_hammer
+  excluded) plus a version found from launches, the running clients or the nearest state. Changes
+  are diffed per profile, so `server` means "changed since that profile's previous fetch". The
+  derived tables `flag_writers` and `client_flag_changes` (schema v5, no offset reset) are rebuilt
+  on every ingest, and stored events are never rewritten. The views gain `client_*` columns,
+  `cgw sessions` shows the client's own flags and `cgw report -v` names writers.
+  Validated on the real log (to 04:26 UTC): all 51 states assigned 12–0, none ambiguous, 0
+  unresolved versions. The 4,013 events stored as `server` become 228 per-profile `server`
+  changes and 2 flaps, none on velvet_hammer. A newly launched CLI 2.1.345 explained the 21:52 and
+  04:26 "server" passes, and 265 CLI requests now get the CLI's set instead of Desktop's.
+  Reviews found and fixed:
+  - a baseline row that could collide with a pass and break every later ingest;
+  - reads that were not one snapshot;
+  - a rebuild that grew superlinearly (a year: ~6–11 min → 4.5 s);
+  - view SQL that grew to ~12 min at a year (→ 7.9 s);
+  - an untested v4→v5 view upgrade;
+  - `cgw sessions` crashing on a not-yet-upgraded v4 db.
+  The optimised writer was checked against the reviewed one: identical on the live log, on 4×
+  tiled and on 3,000 random logs. Known slow spot, not from this change: `session_metrics` takes
+  ~67 s at a synthetic year (mostly `session_base`). Follow-ups: #26 (accounts), #27
+  (`clientDataCacheSlots`).

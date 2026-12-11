@@ -17,6 +17,14 @@ All notable changes are recorded here. The format follows
   (within 5.5 minutes), since Claude Code only creates the transcript at the first prompt. The one
   case where a stored event changes: only `unknown` events, only once, keeping their detail.
 - `cgw --version` prints the installed version (long form only: `-v` is `--verbose`).
+- Per-client flag state ([#19], ADR 0006). Claude Code clients share one flag cache but are
+  served different sets, so each flag pass is now assigned to the client that wrote it (kind and
+  version). A `server` change means a change since that same client's previous fetch, which turns
+  the alternation between the CLI and Claude Desktop into what it is. `cgw ingest` rebuilds the
+  derived tables `flag_writers` and `client_flag_changes`; stored events are never rewritten.
+  `requests_flagged` and `session_metrics` gain `client_*` columns, `cgw sessions` shows the
+  session's own client's flags, and `cgw report -v` names each pass's writer. Schema v5: upgrade
+  the installed tool and restart `cgw` before any v5 build opens the live database.
 
 ### Fixed
 
@@ -81,4 +89,5 @@ First public version.
 [Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/rtk94/claude-growthbook-watcher/releases/tag/v0.2.0
 [#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
+[#19]: https://github.com/rtk94/claude-growthbook-watcher/issues/19
 [#21]: https://github.com/rtk94/claude-growthbook-watcher/issues/21

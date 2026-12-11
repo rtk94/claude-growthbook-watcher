@@ -157,7 +157,8 @@ cache-level view.
    `gap_changed`, `down`).
 3. `pending`: `flag_writers` is empty, or a flag pass at or before `r.ts` has a higher watermark
    (`MAX(events.id)`) than every `flag_writers` row (by id, not ts, since a clock step back gives a
-   pass an older ts and a higher id). That pass has not been assigned yet; it will be by the next `cgw ingest`.
+   pass an older ts and a higher id). That pass has not been assigned yet; the next `cgw ingest`
+   will assign it.
 4. `no_state`: the profile has no assigned pass yet. The request never borrows another client's
    set, nor another version's.
 5. `ambiguous`: between the profile's pass and `r.ts` there is an `ambiguous_kind` pass, or an
