@@ -34,7 +34,7 @@ first. Before treating them as rollouts, check whether the two biggest changes (
 
 ## Then
 - Cut v0.3.0 (CHANGELOG `[Unreleased]` has four entries).
-- `session_metrics` takes about 67 s on a synthetic year, mostly in `session_base`. It is fine
+- #31: `session_metrics` takes about 67 s on a synthetic year, mostly in `session_base`. It is fine
   today (0.18 s for 24 h) but needs work before Phase 3 runs over months.
 - #26 account fingerprint, #27 `clientDataCacheSlots` cross-check.
 - Reddit post draft (path in `CLAUDE.local.md`). velvet_hammer has no per-profile change at all.
