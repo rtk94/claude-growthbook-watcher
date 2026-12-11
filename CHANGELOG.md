@@ -6,6 +6,8 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
 ### Added
 
 - Settings changed by accepting one of Claude Code's own prompts are attributed `prompt`
@@ -86,7 +88,8 @@ First public version.
 - `cgw report`: change timeline grouped by local day, filterable by key, source, time and count.
 - `cgw install-unit`: writes a systemd user unit that mounts Claude Code's files read-only.
 
-[Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rtk94/claude-growthbook-watcher/releases/tag/v0.2.0
 [#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
 [#19]: https://github.com/rtk94/claude-growthbook-watcher/issues/19

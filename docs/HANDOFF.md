@@ -7,7 +7,7 @@ means a change since that profile's own previous fetch. The live log goes from 4
 `server` events to 229 per-profile `server` changes plus 2 flaps. `cgw sessions` shows each
 session's own client's flags, and `cgw report -v` names each pass's writer. #19 stays open for its
 live criterion. Pre-v5 copy: `cgw.pre-v5.2026-12-11.db` beside the live db (v4, 5,077 events).
-`cgw --version` still says 0.2.0.
+Released as v0.3.0.
 
 ## Verified vs built
 - Verified:
@@ -33,7 +33,6 @@ first. Before treating them as rollouts, check whether the two biggest changes (
 10:17 UTC with 42 keys and 19:45 UTC with 43 keys) were account switches (#26).
 
 ## Then
-- Cut v0.3.0 (CHANGELOG `[Unreleased]` has four entries).
 - #31: `session_metrics` takes about 67 s on a synthetic year, mostly in `session_base`. It is fine
   today (0.18 s for 24 h) but needs work before Phase 3 runs over months.
 - #26 account fingerprint, #27 `clientDataCacheSlots` cross-check.

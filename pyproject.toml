@@ -1,6 +1,6 @@
 [project]
 name = "claude-growthbook-watcher"
-version = "0.2.0"
+version = "0.3.0"
 description = "Watch Claude Code GrowthBook flags and model/effort settings; log every change with attribution."
 readme = "README.md"
 license = "MIT"
