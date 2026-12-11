@@ -12,8 +12,8 @@ logged within seconds, with an attribution, and nothing is missed while the serv
 uv sync                                          # setup
 uv run cgw watch                                 # run the collector in the foreground
 uv run cgw watch --once                          # one pass, print what changed, exit
-uv run cgw report                                # change timeline
-uv run cgw report -v --key 'flags.*' --since 24h # filtered, with attribution detail
+uv run cgw report [-v --key 'flags.*' --since 24h]  # change timeline, filtered, attribution detail
+uv run cgw status [--line]                       # collector alive? + 24h stats; --line for a status bar
 uv run cgw ingest [--full]                       # transcripts -> requests/tool_calls/marks (incremental)
 uv run cgw sessions [-v] [--since 24h] [--project G] [--model G]  # per-session metrics + flag state
 uv run cgw backup DIR [--keep 7] [--scrub]       # online-backup the db to DIR/cgw-<stamp>.db.gz
