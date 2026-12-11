@@ -8,6 +8,8 @@ line and ``cgw sessions`` cannot disagree about whether the collector was watchi
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
+from sqlite3 import DatabaseError
 
 from .flagstate import GRACE
 from .store import Store
@@ -27,6 +29,39 @@ class Status:
     server_changes_24h: int | None
     last_server_change: datetime | None
     unknown_7d: int  # events whose cause stayed `unknown` after refinement
+
+
+@dataclass(frozen=True)
+class Unavailable:
+    short: str  # for the status line: `cgw ✗ <short>`
+    long: str  # a sentence for stderr
+
+
+def read_status(
+    db_path: Path, now: datetime, *, busy_timeout_ms: int | None = None
+) -> Status | Unavailable:
+    """Open ``db_path`` read-only (never creating it) and gather; any failure is named."""
+    if not db_path.exists():
+        return Unavailable(
+            "no database", f"no database at {db_path}; is the cgw service installed?"
+        )
+    try:
+        with Store(db_path, read_only=True, busy_timeout_ms=busy_timeout_ms) as store:
+            if store.schema_version() < 3:  # no `collector_runs` before v3
+                return Unavailable(
+                    "old schema", f"{db_path} predates collector runs; run `cgw ingest`"
+                )
+            return gather(store, now)
+    except RuntimeError as exc:  # a schema newer than this build
+        return Unavailable("upgrade cgw", f"cannot read {db_path}: {exc}")
+    except (DatabaseError, OSError, ValueError) as exc:
+        # ValueError: a timestamp `fromisoformat` rejects. Still a line, never a traceback.
+        return Unavailable("unreadable", f"cannot read {db_path}: {exc}")
+
+
+def fail_line(short: str, *, color: bool) -> str:
+    text = f"cgw ✗ {short}"
+    return f"{RED}{text}{RESET}" if color else text
 
 
 def gather(store: Store, now: datetime) -> Status:

@@ -187,18 +187,23 @@ cgw ✗ down 14m                    no heartbeat for 14 minutes
 ```
 
 "Running" means the latest heartbeat is under 120 s old. The flag figures come from
-`client_flag_changes`, so they update when `cgw ingest` runs. Starting `cgw` takes about 0.1 s, and
-Claude Code redraws the status line often, so cache the output. In a `statusLine` command script:
+`client_flag_changes`, so they update when `cgw ingest` runs. When something is wrong the segment
+says what, in red: `no database`, `old schema`, `upgrade cgw`, `unreadable` or `error`.
+
+Claude Code redraws the status line often, so use `cgw-statusline` there, not `cgw status`. It
+prints the same segment, cached for 30 s under `~/.cache/claude-growthbook-watcher/`, and only
+loads the database code when the cache is stale. A cached line takes about 20 ms. It always
+prints a line and exits 0. If cgw is your whole status line, point `~/.claude/settings.json` at it:
+
+```json
+"statusLine": { "type": "command", "command": "cgw-statusline" }
+```
+
+In your own status line script, add it as one segment. The `timeout` makes sure a stuck database
+can never stall your status line:
 
 ```bash
-cache=${XDG_CACHE_HOME:-$HOME/.cache}/cgw-statusline
-if (( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) >= 30 )); then
-  tmp=$(mktemp "$cache.XXXXXX")   # one per caller: several sessions may refresh at once
-  timeout 2 cgw status --line >"$tmp" 2>/dev/null
-  [ -s "$tmp" ] || echo 'cgw ✗ no output' >"$tmp"   # timed out, or cgw not on PATH
-  mv -f "$tmp" "$cache"
-fi
-printf '%s' "$(cat "$cache" 2>/dev/null)"
+seg=$(timeout 1 cgw-statusline 2>/dev/null) || seg=$'\e[31mcgw ✗ unavailable\e[0m'
 ```
 
 ## How it works
