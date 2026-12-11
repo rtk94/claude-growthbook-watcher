@@ -42,6 +42,10 @@ MIN_SESSIONS: Final = 3
 RESAMPLES: Final = 1000
 CONFIDENCE: Final = 0.95
 SEED: Final = 0
+#: A placebo cell may not have more sessions on a side than the real one. With more, its bootstrap
+#: standard deviation is less biased low, so its z is smaller and the real group beats it too
+#: easily; with fewer it is conservative. scripts/impact_null_sim.py: 44% false positives at 3 real
+#: vs 20 placebo sessions, 19% at 4 vs 6, 8% at equal counts.
 #: Beating every one of k exchangeable placebos has chance 1/(k+1) under no effect: 9 gives 10%.
 MIN_PLACEBOS: Final = 9
 
@@ -199,6 +203,8 @@ class Cell:
     metric: str
     n_before: int
     n_after: int
+    sessions_before: int
+    sessions_after: int
     delta: float
     lo: float
     hi: float
@@ -280,19 +286,22 @@ def assess(real: Comparison, placebos: Sequence[Comparison]) -> Assessment:
     """Judge a group's comparison against `placebos`: comparisons where nothing changed.
 
     The group statistic is the largest `z` over its cells. A placebo counts only if it has every
-    cell of the group (same stratum and metric), and its statistic is the largest `z` over those
-    same cells, so both sides take a maximum over the same number of cells. A cell is `shifted`
-    when its interval excludes zero and its `z` beats the largest placebo statistic, with at
-    least `MIN_PLACEBOS` placebos; a clear shift that beats fewer is `unchecked`. Beating every
-    one of k exchangeable placebos has chance 1/(k+1) under no effect, whatever the cell count.
+    cell of the group (same stratum and metric), none with more sessions
+    than the real cell on a side, and is not an exact copy of one already counted. Its statistic
+    is the largest `z` over those same cells, so both sides take a maximum over the same number of
+    cells. A cell is `shifted` when its interval excludes zero and its `z` beats the largest
+    placebo statistic, with at least `MIN_PLACEBOS` placebos; a clear shift that beats fewer is
+    `unchecked`. Beating every one of k exchangeable placebos has chance 1/(k+1) under no effect,
+    whatever the cell count. Placebos must also not share requests with each other or with the
+    real comparison: this function cannot see that, so the caller must ensure it (stage 3).
     Placebo samples must be filtered like the real ones (e.g. the session-start cutoff).
     """
-    keys = {(c.stratum, c.metric) for c in real.cells}
+    mine = {(c.stratum, c.metric): c for c in real.cells}
     stats = []
-    for p in placebos:
-        zs = {(c.stratum, c.metric): c.z for c in p.cells}
-        if keys and keys <= zs.keys():
-            stats.append(max(zs[k] for k in keys))
+    for p in dict.fromkeys(p.cells for p in placebos):  # an identical comparison counts once
+        theirs = {(c.stratum, c.metric): c for c in p}
+        if mine and mine.keys() <= theirs.keys() and all(_alike(mine[k], theirs[k]) for k in mine):
+            stats.append(max(theirs[k].z for k in mine))
     biggest = max(stats) if stats else None
     cells = tuple(CellVerdict(c, _status(c, len(stats), biggest)) for c in real.cells)
     statuses = {v.status for v in cells}
@@ -306,6 +315,14 @@ def assess(real: Comparison, placebos: Sequence[Comparison]) -> Assessment:
     else:
         verdict = "insufficient"
     return Assessment(verdict, real, cells, len(stats), biggest)
+
+
+def _alike(real: Cell, placebo: Cell) -> bool:
+    """A placebo cell is comparable if it does not have more sessions than the real one."""
+    return (
+        placebo.sessions_before <= real.sessions_before
+        and placebo.sessions_after <= real.sessions_after
+    )
 
 
 def _status(cell: Cell, placebos: int, biggest: float | None) -> Status:
@@ -350,7 +367,7 @@ def _cell(
     delta = stat(_flat(a, sorted(a))) - stat(_flat(b, sorted(b)))
     lo, hi, sd = _bootstrap(b, a, stat, resamples, rng)
     z = 0.0 if delta == 0 else (abs(delta) / sd if sd > 0 else math.inf)
-    return Cell(stratum, metric.name, n_b, n_a, delta, lo, hi, z)
+    return Cell(stratum, metric.name, n_b, n_a, len(b), len(a), delta, lo, hi, z)
 
 
 def _flat(by_session: dict[str, list[float]], ids: Iterable[str]) -> list[float]:

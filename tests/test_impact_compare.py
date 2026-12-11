@@ -40,13 +40,14 @@ def sessions(
     subagent=False,
     start=T0,
     metric="out",
+    jitter=1,
 ):
-    """`n_sessions` sessions `spread` apart in level; each request jitters by -1, 0 or +1."""
+    """`n_sessions` sessions `spread` apart; each request jitters by -1, 0 or +1 times `jitter`."""
     out = []
     for s in range(n_sessions):
         level = base + spread * (s - (n_sessions - 1) / 2)
         for r in range(per_session):
-            values = {metric: level + (r % 3 - 1)}
+            values = {metric: level + jitter * (r % 3 - 1)}
             out.append(Sample(f"{prefix}{s}", model, effort, subagent, utc_iso(start), values))
     return out
 
@@ -277,17 +278,17 @@ def test_cells_carry_a_standardised_shift():
 # --- verdicts ----------------------------------------------------------------------------------
 
 
-def null_pair(tag, base=100):
+def null_pair(tag, base=100, per=10):
     return (
-        sessions(f"{tag}b", 6, 10, base=base, spread=4),
-        sessions(f"{tag}a", 6, 10, base=base, spread=4),
+        sessions(f"{tag}b", 6, per, base=base, spread=4),
+        sessions(f"{tag}a", 6, per, base=base, spread=4),
     )
 
 
-def shifted_pair(tag, by, base=100):
+def shifted_pair(tag, by, base=100, per=10):
     return (
-        sessions(f"{tag}b", 6, 10, base=base, spread=4),
-        sessions(f"{tag}a", 6, 10, base=base + by, spread=4),
+        sessions(f"{tag}b", 6, per, base=base, spread=4),
+        sessions(f"{tag}a", 6, per, base=base + by, spread=4),
     )
 
 
@@ -297,7 +298,8 @@ def judge(before, after, pairs, metrics=(OUT,)):
 
 
 def nulls(n, base=100):
-    return [null_pair(f"p{i}", base) for i in range(n)]
+    # Each placebo has a different request count: identical comparisons would count once.
+    return [null_pair(f"p{i}", base, per=10 + i) for i in range(n)]
 
 
 def test_a_shift_beyond_nine_null_placebos_is_shifted():
@@ -326,7 +328,7 @@ def test_with_no_placebos_a_clear_shift_is_unchecked():
 
 def test_a_shift_smaller_than_a_placebo_shift_is_no_evidence_whichever_way_it_went():
     for placebo_shift in (60, -60):
-        placebos = [shifted_pair(f"p{i}", placebo_shift) for i in range(MIN_PLACEBOS)]
+        placebos = [shifted_pair(f"p{i}", placebo_shift, per=10 + i) for i in range(MIN_PLACEBOS)]
         verdict = judge(*shifted_pair("r", 50), placebos)
         assert verdict.verdict == "no_evidence", placebo_shift
 
@@ -337,7 +339,7 @@ def test_one_big_placebo_among_null_ones_is_enough_to_beat_the_shift():
 
 
 def test_a_shift_equal_to_the_biggest_placebo_shift_is_no_evidence():
-    placebos = [shifted_pair(f"p{i}", 50) for i in range(MIN_PLACEBOS)]
+    placebos = [shifted_pair(f"p{i}", 50, per=10 + i) for i in range(MIN_PLACEBOS)]
     verdict = judge(*shifted_pair("r", 50), placebos)
     assert verdict.verdict == "no_evidence"
     assert verdict.placebo_max == verdict.cells[0].cell.z
@@ -383,14 +385,17 @@ def test_a_placebo_with_an_insufficient_stratum_does_not_count():
     assert (enough.verdict, enough.placebo_groups) == ("shifted", MIN_PLACEBOS)
 
 
-def two_models(tag, m2_base):
-    return sessions(f"{tag}1", 6, 10, base=100, spread=4) + sessions(
-        f"{tag}2", 6, 10, base=m2_base, spread=1, model="m2"
+def two_models(tag, m2_base, per=10):
+    return sessions(f"{tag}1", 6, per, base=100, spread=4) + sessions(
+        f"{tag}2", 6, per, base=m2_base, spread=1, model="m2"
     )
 
 
 def test_one_shifted_cell_makes_the_group_shifted():
-    placebos = [(two_models(f"p{i}b", 10), two_models(f"p{i}a", 10)) for i in range(MIN_PLACEBOS)]
+    placebos = [
+        (two_models(f"p{i}b", 10, 10 + i), two_models(f"p{i}a", 10, 10 + i))
+        for i in range(MIN_PLACEBOS)
+    ]
     verdict = judge(two_models("rb", 10), two_models("ra", 90), placebos)
     assert verdict.verdict == "shifted"
     assert {v.cell.stratum.model: v.status for v in verdict.cells} == {
@@ -405,15 +410,19 @@ STRATA = [Stratum(f"model{i}", "high", False) for i in range(6)]
 METRICS = [f"metric{i}" for i in range(6)]
 
 
-def fake_comparison(z_of, clear=()):
+def fake_comparison(z_of, clear=(), n=40, sessions_before=6, sessions_after=6):
     """A comparison over every stratum and metric, with the given z per cell (default 0.5)."""
     cells = []
     for s in STRATA:
         for m in METRICS:
             z = z_of.get((s, m), 0.5)
             lo, hi = (1.0, 5.0) if (s, m) in clear else (-1.0, 1.0)
-            cells.append(Cell(s, m, 40, 40, 3.0, lo, hi, z))
+            cells.append(Cell(s, m, n, n, sessions_before, sessions_after, 3.0, lo, hi, z))
     return Comparison((), (), tuple(cells))
+
+
+def distinct(k, **kw):
+    return [fake_comparison({}, n=40 + i, **kw) for i in range(k)]
 
 
 def test_a_lucky_cell_among_many_does_not_make_a_group_shifted():
@@ -422,7 +431,9 @@ def test_a_lucky_cell_among_many_does_not_make_a_group_shifted():
     # counterpart (0.5) it would pass; judged as a group it must not.
     lucky = (STRATA[2], METRICS[3])
     real = fake_comparison({lucky: 3.0}, clear={lucky})
-    placebos = [fake_comparison({(STRATA[i % 6], METRICS[(i + 1) % 6]): 5.0}) for i in range(9)]
+    placebos = [
+        fake_comparison({(STRATA[i % 6], METRICS[(i + 1) % 6]): 5.0}, n=40 + i) for i in range(9)
+    ]
     verdict = assess(real, placebos)
     assert verdict.placebo_max == 5.0
     assert verdict.verdict == "no_evidence"
@@ -431,7 +442,9 @@ def test_a_lucky_cell_among_many_does_not_make_a_group_shifted():
 def test_a_cell_beyond_every_placebo_cell_in_the_group_is_shifted():
     big = (STRATA[1], METRICS[4])
     real = fake_comparison({big: 9.0}, clear={big})
-    placebos = [fake_comparison({(STRATA[i % 6], METRICS[(i + 1) % 6]): 5.0}) for i in range(9)]
+    placebos = [
+        fake_comparison({(STRATA[i % 6], METRICS[(i + 1) % 6]): 5.0}, n=40 + i) for i in range(9)
+    ]
     verdict = assess(real, placebos)
     assert verdict.verdict == "shifted"
     assert [v.cell for v in verdict.cells if v.status == "shifted"] == [
@@ -442,14 +455,14 @@ def test_a_cell_beyond_every_placebo_cell_in_the_group_is_shifted():
 def test_a_cell_beyond_the_placebos_but_with_an_interval_over_zero_is_not_shifted():
     big = (STRATA[1], METRICS[4])
     real = fake_comparison({big: 9.0})  # z large, interval (-1, 1)
-    assert assess(real, [fake_comparison({})] * 9).verdict == "no_evidence"
+    assert assess(real, distinct(9)).verdict == "no_evidence"
 
 
 def test_a_placebo_missing_any_cell_of_the_group_is_not_counted():
     big = (STRATA[1], METRICS[4])
     real = fake_comparison({big: 9.0}, clear={big})
     partial = Comparison((), (), fake_comparison({}).cells[:-1])
-    verdict = assess(real, [fake_comparison({})] * 8 + [partial])
+    verdict = assess(real, distinct(8) + [partial])
     assert (verdict.verdict, verdict.placebo_groups) == ("unchecked", 8)
 
 
@@ -464,6 +477,88 @@ def test_placebo_cells_outside_the_groups_own_cells_are_ignored():
             if (c.stratum, c.metric) == only
         ),
     )
-    loud_elsewhere = fake_comparison({(STRATA[3], METRICS[3]): 9.0})
-    verdict = assess(real, [loud_elsewhere] * 9)
+    verdict = assess(
+        real, [fake_comparison({(STRATA[3], METRICS[3]): 9.0}, n=40 + i) for i in range(9)]
+    )
     assert (verdict.verdict, verdict.placebo_max) == ("shifted", 0.5)
+
+
+def flat_pair(tag, by, per=10):
+    """Every session identical: the bootstrap has no spread at all (sd 0)."""
+    return (
+        sessions(f"{tag}b", 6, per, base=100, spread=0),
+        sessions(f"{tag}a", 6, per, base=100 + by, spread=0),
+    )
+
+
+def test_a_shift_with_no_bootstrap_spread_is_infinitely_standardised():
+    placebos = [flat_pair(f"p{i}", 0, per=10 + i) for i in range(MIN_PLACEBOS)]
+    verdict = judge(*flat_pair("r", 50), placebos)
+    assert verdict.cells[0].cell.z == float("inf")
+    assert verdict.verdict == "shifted"
+
+
+def test_a_placebo_with_no_change_and_no_spread_does_not_veto():
+    placebos = [flat_pair(f"p{i}", 0, per=10 + i) for i in range(MIN_PLACEBOS)]
+    assert all(c.z == 0 for p in placebos for c in compare(*p, [OUT], **FAST).cells)
+    assert judge(*shifted_pair("r", 50), placebos).verdict == "shifted"
+
+
+def two_units(tag, a_after, b_after, per=10):
+    """Metric `a` is in thousands with wide spread; `b` is a share-sized number with a tight one."""
+    a = lambda base, role: sessions(f"{tag}{role}", 6, per, base=base, spread=60, metric="a")  # noqa: E731
+    b = lambda base, role: sessions(  # noqa: E731
+        f"{tag}{role}", 6, per, base=base, spread=0.02, metric="b", jitter=0.01
+    )
+
+    def merged(a_base, b_base, role):
+        rows = a(a_base, role)
+        for r, extra in zip(rows, b(b_base, role), strict=True):
+            r.values["b"] = extra.values["b"]
+        return rows
+
+    return merged(1000, 0.5, "b"), merged(a_after, b_after, "a")
+
+
+def test_cells_are_compared_on_a_standardised_scale_not_in_their_own_units():
+    metrics = (Metric("a"), Metric("b"))
+    # Placebos drift 15 in the thousands-scale metric; the real change moves the small one by 0.3.
+    placebos = [two_units(f"p{i}", 1015, 0.5, per=10 + i) for i in range(MIN_PLACEBOS)]
+    verdict = judge(*two_units("r", 1000, 0.8), placebos, metrics)
+    assert verdict.placebo_max < 3
+    assert verdict.verdict == "shifted"
+    assert [v.cell.metric for v in verdict.cells if v.status == "shifted"] == ["b"]
+
+
+# --- placebos that do not resemble the real comparison -----------------------------------------
+
+
+BIG = (STRATA[0], METRICS[0])
+
+
+def test_placebos_with_more_sessions_than_the_real_group_are_not_counted():
+    real = fake_comparison({BIG: 9.0}, clear={BIG})  # 6 sessions a side
+    verdict = assess(real, distinct(MIN_PLACEBOS, sessions_before=7, sessions_after=7))
+    assert (verdict.verdict, verdict.placebo_groups) == ("unchecked", 0)
+
+
+def test_placebos_with_fewer_or_equal_sessions_are_counted():
+    real = fake_comparison({BIG: 9.0}, clear={BIG})
+    placebos = distinct(MIN_PLACEBOS - 3) + [
+        fake_comparison({}, n=60 + i, sessions_before=4, sessions_after=3) for i in range(3)
+    ]
+    verdict = assess(real, placebos)
+    assert (verdict.verdict, verdict.placebo_groups) == ("shifted", MIN_PLACEBOS)
+
+
+def test_one_side_having_more_sessions_is_enough_to_exclude_a_placebo():
+    real = fake_comparison({BIG: 9.0}, clear={BIG})
+    for before, after in ((7, 6), (6, 7)):
+        placebos = distinct(MIN_PLACEBOS, sessions_before=before, sessions_after=after)
+        assert assess(real, placebos).placebo_groups == 0
+
+
+def test_identical_placebo_comparisons_count_once():
+    real = fake_comparison({BIG: 9.0}, clear={BIG})
+    verdict = assess(real, [fake_comparison({})] * MIN_PLACEBOS)
+    assert (verdict.verdict, verdict.placebo_groups) == ("unchecked", 1)
