@@ -15,6 +15,7 @@ import os
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 _VERSION = r"(\d+\.\d+\.\d+)"
@@ -89,24 +90,71 @@ def running_clients(proc: Path = Path("/proc"), uid: int | None = None) -> Clien
     found: list[Client] = []
     unreadable = 0
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
-        try:
-            client = classify_exe(str((entry / "exe").readlink()))
-        except OSError:  # EACCES in the sandbox or for another user; ENOENT for kernel threads
-            try:
-                if entry.stat().st_uid != uid:
-                    continue
-                argv0 = (entry / "cmdline").read_bytes().split(b"\0", 1)[0]
-            except FileNotFoundError:  # exited since the listing
-                continue
-            except OSError:
-                unreadable += 1
-                continue
-            client = classify_argv0(argv0.decode(errors="replace"))
-        if client is not None:
+        client = _client_of(entry, uid)
+        if client is _UNREADABLE:
+            unreadable += 1
+        elif isinstance(client, Client):
             found.append(client)
     return ClientScan(found, unreadable)
+
+
+def client_start_times(
+    proc: Path = Path("/proc"), uid: int | None = None, hz: int | None = None
+) -> list[datetime]:
+    """When each Claude Code process of this user started (ADR 0005), from ``/proc/<pid>/stat``.
+
+    ``stat`` stays readable inside the service's sandbox, unlike ``exe``. Anything unreadable is
+    left out: an empty list only means no start time is known.
+    """
+    uid = os.getuid() if uid is None else uid
+    hz = os.sysconf("SC_CLK_TCK") if hz is None else hz
+    try:
+        boot = _boot_time(proc)
+        entries = list(proc.iterdir())
+    except OSError:
+        return []
+    if boot is None:
+        return []
+    starts = []
+    for entry in entries:
+        if not isinstance(_client_of(entry, uid), Client):
+            continue
+        try:
+            # The command name in field 2 may hold spaces and parentheses; it ends at the last ")".
+            fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            ticks = int(fields[19])  # field 22, starttime, in clock ticks since boot
+        except (OSError, IndexError, ValueError):
+            continue
+        starts.append(datetime.fromtimestamp(boot + ticks / hz, UTC))
+    return starts
+
+
+_UNREADABLE = object()
+
+
+def _client_of(entry: Path, uid: int) -> Client | object | None:
+    """The client a ``/proc`` entry is, ``None`` if it is none, ``_UNREADABLE`` if unknowable."""
+    if not entry.name.isdigit():
+        return None
+    try:
+        return classify_exe(str((entry / "exe").readlink()))
+    except OSError:  # EACCES in the sandbox or for another user; ENOENT for kernel threads
+        try:
+            if entry.stat().st_uid != uid:
+                return None
+            argv0 = (entry / "cmdline").read_bytes().split(b"\0", 1)[0]
+        except FileNotFoundError:  # exited since the listing
+            return None
+        except OSError:
+            return _UNREADABLE
+        return classify_argv0(argv0.decode(errors="replace"))
+
+
+def _boot_time(proc: Path) -> int | None:
+    for line in (proc / "stat").read_text().splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    return None
 
 
 def describe_clients(scan: ClientScan) -> str:

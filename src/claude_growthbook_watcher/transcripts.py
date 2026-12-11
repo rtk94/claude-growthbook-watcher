@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .attribute import DEFAULT_WINDOW, CommandEvent, parse_command_entries
+from .records import facts_from_record
+from .refine import SessionOpening
 
 log = logging.getLogger(__name__)
 
@@ -117,3 +119,77 @@ def _earliest_ts(lines: list[str]) -> datetime | None:
             except ValueError:
                 continue
     return None
+
+
+#: How much of a transcript to read looking for its first prompt. A session's first prompt comes
+#: within its first few records; a file without one this far in is not a session starting.
+OPENING_MAX_BYTES = 1024 * 1024
+
+_USER_ACTIONS = ("prompt", "command")
+
+_MTIME_SLACK = timedelta(seconds=1)
+
+
+def session_openings(
+    since: datetime, *, home: Path | None = None, max_bytes: int = OPENING_MAX_BYTES
+) -> list[SessionOpening]:
+    """The first record and first prompt of each session transcript written to since ``since``.
+
+    Read from the start, stopping at the first prompt. Only top-level transcripts: a subagent's
+    file is not a session the user started.
+    """
+    base = Path.home() if home is None else home
+    root = base / ".claude" / "projects"
+    if not root.is_dir():
+        return []
+    openings = []
+    for path in root.glob("*/*.jsonl"):
+        try:
+            touched = datetime.fromtimestamp(path.stat().st_mtime, tz=since.tzinfo)
+        except OSError:  # removed between glob and stat
+            continue
+        # File times come from the kernel's coarse clock and can read a few ms early.
+        if touched < since - _MTIME_SLACK:
+            continue
+        opening = _opening(path, max_bytes)
+        if opening is not None:
+            openings.append(opening)
+    return openings
+
+
+def _opening(path: Path, max_bytes: int) -> SessionOpening | None:
+    first: datetime | None = None
+    read = 0
+    try:
+        with path.open("rb") as handle:
+            for raw in handle:
+                read += len(raw)
+                if read > max_bytes:
+                    return None
+                try:
+                    record = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                ts = _parse(record.get("timestamp"))
+                if ts is None:
+                    continue
+                first = first or ts
+                marks = facts_from_record(record).marks
+                if any(mark["kind"] in _USER_ACTIONS for mark in marks):
+                    return SessionOpening(path.stem, first_record=first, first_prompt=ts)
+    except OSError as exc:
+        log.debug("skipping transcript %s: %s", path, exc)
+    return None
+
+
+def _parse(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    # A time without a zone cannot be compared with the change's UTC time.
+    return parsed if parsed.tzinfo is not None else None

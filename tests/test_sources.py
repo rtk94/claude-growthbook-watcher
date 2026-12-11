@@ -59,13 +59,13 @@ class TestReadJson:
 
 
 class TestResolveSources:
-    def test_finds_both_sources(self, tmp_path):
+    def test_finds_all_three_sources(self, tmp_path):
         (tmp_path / ".claude").mkdir()
         (tmp_path / ".claude.json").write_text("{}")
         (tmp_path / ".claude" / "settings.json").write_text("{}")
         sources = {s.name: s for s in resolve_sources(home=tmp_path)}
-        assert set(sources) == {"flags", "settings"}
-        assert sources["flags"].path == tmp_path / ".claude.json"
+        assert set(sources) == {"flags", "prompts", "settings"}
+        assert sources["flags"].path == sources["prompts"].path == tmp_path / ".claude.json"
 
     def test_a_symlinked_settings_file_is_resolved(self, tmp_path):
         # ~/.claude/settings.json is a symlink into a dotfiles repo; inotify must watch
@@ -89,6 +89,8 @@ class TestResolveSources:
             flat = source.extract(read_json(source.path))
             if source.name == "flags":
                 assert flat["flags.f"] is True
+            elif source.name == "prompts":
+                assert flat == {}
             else:
                 assert flat == {"model": "claude-opus-5"}
 
@@ -96,4 +98,4 @@ class TestResolveSources:
         # The watcher must come up and wait, not refuse to start.
         (tmp_path / ".claude.json").write_text("{}")
         names = {s.name for s in resolve_sources(home=tmp_path)}
-        assert names == {"flags", "settings"}
+        assert names == {"flags", "prompts", "settings"}
