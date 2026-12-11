@@ -174,12 +174,16 @@ class Collector:
             overrides=overrides,
         )
         self._fetched_ms[source.name] = fetched_ms
-        if overrides:
+        rest = len(changes) - len(overrides)
+        if overrides and not rest:
+            log.info("%s: %d change(s), all attributed to client_switch", source.name, len(changes))
+        elif overrides:
             log.info(
-                "%s: %d change(s), %d attributed to client_switch, the rest to %s",
+                "%s: %d change(s), %d attributed to client_switch, %d to %s",
                 source.name,
                 len(changes),
                 len(overrides),
+                rest,
                 attribution.kind,
             )
         else:
