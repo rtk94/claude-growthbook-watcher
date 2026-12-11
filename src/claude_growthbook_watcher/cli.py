@@ -11,11 +11,11 @@ from pathlib import Path
 from .backup import DEFAULT_KEEP, BackupError, backup_sqlite, scrub_identifying_text
 from .diff import MISSING
 from .ingest import IngestAlreadyRunning, ProjectsDirNotFound, run_ingest
-from .report import parse_since, render
+from .report import parse_since, query_writers, render
 from .sessions_report import query_sessions
 from .sessions_report import render as render_sessions
 from .sources import resolve_sources
-from .store import Event, Store, default_db_path
+from .store import SCHEMA_VERSION, Event, Store, default_db_path
 from .unit import UnitExists, install_unit
 from .watch import DEFAULT_DEBOUNCE, Collector, watch_loop
 
@@ -193,7 +193,8 @@ def _report(db_path: Path, args: argparse.Namespace) -> int:
         except sqlite3.DatabaseError as exc:
             print(f"cannot read the event log in {db_path}: {exc}", file=sys.stderr)
             return 1
-    for line in render(events, verbose=args.verbose):
+        writers = query_writers(store) if args.verbose else None
+    for line in render(events, verbose=args.verbose, writers=writers):
         print(line)
     return 0
 
@@ -214,10 +215,20 @@ def _sessions(db_path: Path, args: argparse.Namespace) -> int:
         return 1
     with store:
         try:
-            if store.schema_version() < 3:
+            version = store.schema_version()
+            if version < 3:
                 print(
                     f"{db_path} predates session metrics (schema version "
-                    f"{store.schema_version()}); run `cgw ingest` to upgrade it",
+                    f"{version}); run `cgw ingest` to upgrade it",
+                    file=sys.stderr,
+                )
+                return 1
+            if version < SCHEMA_VERSION:
+                # A read-only reader cannot upgrade, and the older views lack this build's
+                # columns: say so instead of failing mid-report.
+                print(
+                    f"{db_path} is schema version {version}, this cgw needs {SCHEMA_VERSION};"
+                    " run `cgw ingest` or restart the cgw service to upgrade it",
                     file=sys.stderr,
                 )
                 return 1
@@ -267,6 +278,15 @@ def _ingest(db_path: Path, *, full: bool) -> int:
         f"{stats.files_seen} files read, {stats.skipped_records} records skipped, "
         f"{stats.ties} ties, {stats.moved} moved"
     )
+    w = stats.writers
+    if stats.writers_failed:
+        print("writers: rebuild failed (see log)")
+    else:
+        print(
+            f"writers: {w.passes} passes (cli {w.cli}, desktop {w.desktop}), "
+            f"{w.ambiguous_kind} ambiguous kind, {w.ambiguous_version} unresolved version, "
+            f"{w.flaps} flaps"
+        )
     return 0
 
 

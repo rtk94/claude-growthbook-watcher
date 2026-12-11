@@ -10,11 +10,11 @@ import json
 import logging
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .records import Facts, facts_from_record
-from .store import Store
+from .store import Store, WriterStats
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +44,8 @@ class IngestStats:
     skipped_records: int = 0
     ties: int = 0  # copies with the same key and ts but another session id
     moved: int = 0  # stored rows whose session id changed because another copy won
+    writers: WriterStats = field(default_factory=WriterStats)
+    writers_failed: bool = False  # the derived tables were left as they were
 
 
 def run_ingest(
@@ -114,6 +116,13 @@ def _ingest(store: Store, projects_dir: Path, *, full: bool, chunk_rows: int) ->
         [p for p, row in known.items() if p not in seen and not row["missing_since"]]
     )
     store.resolve_ties()
+    try:
+        stats.writers = store.rebuild_writers()
+    except Exception:
+        # The rebuild is one transaction, so the old derived tables are intact; the transcript
+        # facts above are already committed and must not be lost to a derived-table bug.
+        log.exception("rebuilding flag_writers failed; keeping the previous rows")
+        stats.writers_failed = True
     stats.rows_written += store.uncounted_moves  # owner changes no write counted: net only
     stats.ties = store.tally.ties - ties0
     stats.moved = store.tally.moved - moved0

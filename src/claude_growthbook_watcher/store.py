@@ -13,13 +13,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
+from .clients import parse_clients
 from .diff import MISSING, Change
 from .records import Facts
 from .sqlite_setup import connect_reader, connect_writer, write
 from .times import utc_iso
 from .views import statements as _view_statements
+from .writers import (
+    ENTRYPOINT_KINDS,
+    RECENT_PROFILE,
+    Activity,
+    FlagPass,
+    SessionStart,
+    Writer,
+    assign_writers,
+)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 # One tuple of statements per schema version, all above the version found run inside one
 # transaction. Not executescript(): pysqlite commits any open transaction before running a script,
@@ -149,7 +159,30 @@ _V4 = (
     "UPDATE transcript_files SET offset = 0, size = NULL, mtime_ns = NULL",
 )
 
-_MIGRATIONS = (_V1, _V2, _V3, _V4)
+# ADR 0006: who wrote each flag pass. Derived tables, rebuilt whole by `cgw ingest`; no transcript
+# fact is new, so the offsets are left alone. The views are recreated here (they are only ever
+# created by a migration) so that they gain their client columns (stage 3).
+_V5 = (
+    """
+    CREATE TABLE IF NOT EXISTS flag_writers (
+        ts TEXT PRIMARY KEY, watermark INTEGER NOT NULL, status TEXT NOT NULL, kind TEXT,
+        version TEXT, how TEXT, votes TEXT, prev_ts TEXT, state_ts TEXT, changes INTEGER
+    ) WITHOUT ROWID
+    """,
+    "CREATE INDEX IF NOT EXISTS flag_writers_profile ON flag_writers (kind, version, ts)",
+    """
+    CREATE TABLE IF NOT EXISTS client_flag_changes (
+        ts TEXT NOT NULL, kind TEXT NOT NULL, version TEXT NOT NULL, prev_ts TEXT NOT NULL,
+        key TEXT NOT NULL, old_json TEXT, new_json TEXT, status TEXT NOT NULL,
+        PRIMARY KEY (ts, key)
+    ) WITHOUT ROWID
+    """,
+    # The views look runs up by start time for every row.
+    "CREATE INDEX IF NOT EXISTS collector_runs_started ON collector_runs (started_at)",
+    *_view_statements(),
+)
+
+_MIGRATIONS = (_V1, _V2, _V3, _V4, _V5)
 
 # Ownership upserts (ADR 0003 section 2): the stored row is replaced, whole, only by a copy with a
 # strictly earlier ts, or the same ts and a smaller session id. Order-independent and idempotent.
@@ -296,6 +329,33 @@ class Event:
     fetched_at: str | None
     attribution: str
     detail: str | None
+
+
+@dataclass
+class WriterInputs:
+    """What :func:`assign_writers` replays: the log, the sessions and the request activity."""
+
+    baseline_ts: str
+    baseline: dict[str, Any]
+    passes: list[FlagPass]
+    sessions: list[SessionStart]
+    activity: list[Activity]
+    #: False when no time strictly before the first pass is known: ``flag_writers`` is keyed by
+    #: ts, so a baseline row at a pass's own ts cannot exist. The baseline *state* is still the
+    #: replay's starting cache and ``baseline_ts`` still anchors the activity window.
+    baseline_row: bool = True
+
+
+@dataclass
+class WriterStats:
+    """What a rebuild of ``flag_writers`` wrote."""
+
+    passes: int = 0  # rows, the baseline and the `not_a_fetch` ones included
+    cli: int = 0  # assigned rows
+    desktop: int = 0
+    ambiguous_kind: int = 0
+    ambiguous_version: int = 0
+    flaps: int = 0  # change rows marked flap, so a pair counts 2
 
 
 def default_db_path() -> Path:
@@ -645,6 +705,156 @@ class Store:
             "SELECT COUNT(*) FROM events WHERE source = 'flags' AND id > ?", (event_id,)
         ).fetchone()
         return int(row[0])
+
+    def writer_inputs(self) -> WriterInputs:
+        """The flag log, sessions and requests in the shape :func:`assign_writers` takes.
+
+        Passes are the events grouped by ``ts``. The baseline is the flags state with every event
+        undone. ``baseline_ts`` is empty when no flags state was ever stored.
+        """
+        from .flagstate import state_at  # flagstate imports Event from here
+
+        # One deferred transaction is one WAL read snapshot: a pass committed by ``cgw watch``
+        # between two of these reads would otherwise be in the state but not in the events, and
+        # be folded into the baseline.
+        self._conn.execute("BEGIN")
+        try:
+            inputs = self._writer_inputs(state_at)
+        finally:
+            self._conn.execute("ROLLBACK")  # read-only: nothing to commit
+        return inputs
+
+    def _writer_inputs(self, state_at: Any) -> WriterInputs:
+        row = self._conn.execute(
+            "SELECT MIN(updated_at) AS ts FROM state WHERE source = 'flags'"
+        ).fetchone()
+        if row["ts"] is None:
+            return WriterInputs("", {}, [], [], [])
+        baseline_ts = row["ts"]
+        events = self.query_events(source="flags")
+        by_ts: dict[str, list[Event]] = {}
+        for event in events:
+            by_ts.setdefault(event.ts, []).append(event)
+        passes = []
+        for ts, group in by_ts.items():
+            group = sorted(group, key=lambda e: e.id)
+            clients = next(
+                (c for c in (parse_clients(e.detail) for e in group) if c is not None), None
+            )
+            passes.append(
+                FlagPass(
+                    ts,
+                    group[-1].id,
+                    [Change(e.key, e.old, e.new, "changed") for e in group],
+                    clients,
+                )
+            )
+        # The replay and ``state_at`` run in id order; a clock stepped back (NTP after a
+        # suspend) makes ts disagree with it, so the watermark decides.
+        passes.sort(key=lambda p: p.watermark)
+
+        # ``seen.flags`` carries no time, so the earliest evidence of a first look is the state's
+        # own ``updated_at``, then the earliest collector run. If neither is strictly before the
+        # first pass (the cache was empty when first seen), the baseline row is left out.
+        baseline_row = True
+        if passes:
+            first = min(datetime.fromisoformat(p.ts) for p in passes)
+            if datetime.fromisoformat(baseline_ts) >= first:
+                baseline_row = False
+                run = self._conn.execute(
+                    "SELECT MIN(started_at) AS ts FROM collector_runs"
+                ).fetchone()
+                if run["ts"] is not None and datetime.fromisoformat(run["ts"]) < first:
+                    baseline_ts, baseline_row = run["ts"], True
+
+        kinds = {
+            r["session_id"]: ENTRYPOINT_KINDS[r["entrypoint"]]
+            for r in self._conn.execute("SELECT session_id, entrypoint FROM sessions")
+            if r["entrypoint"] in ENTRYPOINT_KINDS
+        }
+        # A session starts at its earliest request or mark; its version is its first request's.
+        first_request = {
+            r["session_id"]: r["cc_version"]
+            for r in self._conn.execute(
+                "SELECT session_id, cc_version, MIN(ts) FROM requests GROUP BY session_id"
+            )
+        }
+        starts = self._conn.execute(
+            "SELECT session_id, MIN(ts) AS ts FROM "
+            "(SELECT session_id, ts FROM requests UNION ALL SELECT session_id, ts FROM marks) "
+            "GROUP BY session_id"
+        )
+        sessions = [
+            SessionStart(kinds[r["session_id"]], datetime.fromisoformat(r["ts"]), version)
+            for r in starts
+            if r["session_id"] in kinds and (version := first_request.get(r["session_id"]))
+        ]
+        since = utc_iso(datetime.fromisoformat(baseline_ts) - RECENT_PROFILE)
+        activity = [
+            Activity(kinds[r["session_id"]], datetime.fromisoformat(r["ts"]), r["cc_version"])
+            for r in self._conn.execute(
+                "SELECT session_id, ts, cc_version FROM requests "
+                "WHERE cc_version IS NOT NULL AND ts >= ? ORDER BY ts",
+                (since,),
+            )
+            if r["session_id"] in kinds
+        ]
+        baseline = state_at(self.load_state("flags"), events)
+        return WriterInputs(baseline_ts, baseline, passes, sessions, activity, baseline_row)
+
+    def replace_writers(self, writers: Sequence[Writer]) -> WriterStats:
+        """Replace both derived tables with ``writers`` in one transaction."""
+        stats = WriterStats()
+        with write(self._conn) as conn:
+            conn.execute("DELETE FROM flag_writers")
+            conn.execute("DELETE FROM client_flag_changes")
+            rows, change_rows = [], []
+            for w in writers:
+                stats.passes += 1
+                if w.status == "assigned":
+                    stats.cli += w.kind == "cli"
+                    stats.desktop += w.kind == "desktop"
+                elif w.status == "ambiguous_kind":
+                    stats.ambiguous_kind += 1
+                elif w.status == "ambiguous_version":
+                    stats.ambiguous_version += 1
+                rows.append(
+                    (w.ts, w.watermark, w.status, w.kind, w.version, w.how, w.votes,
+                     w.prev_ts, w.state_ts, None if w.changes is None else len(w.changes))
+                )  # fmt: skip
+                for c in w.changes or ():
+                    stats.flaps += c.status == "flap"
+                    change_rows.append(
+                        (w.ts, w.kind, w.version, w.prev_ts, c.key, _encode(c.old),
+                         _encode(c.new), c.status)
+                    )  # fmt: skip
+            conn.executemany(
+                "INSERT INTO flag_writers (ts, watermark, status, kind, version, how, votes, "
+                "prev_ts, state_ts, changes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.executemany(
+                "INSERT INTO client_flag_changes (ts, kind, version, prev_ts, key, "
+                "old_json, new_json, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                change_rows,
+            )
+        return stats
+
+    def rebuild_writers(self) -> WriterStats:
+        """Recompute who wrote every flag pass from the log, replacing the derived tables."""
+        inputs = self.writer_inputs()
+        if not inputs.baseline_ts:
+            return self.replace_writers([])
+        return self.replace_writers(
+            assign_writers(
+                inputs.baseline_ts,
+                inputs.baseline,
+                inputs.passes,
+                sessions=inputs.sessions,
+                activity=inputs.activity,
+                baseline_row=inputs.baseline_row,
+            )
+        )
 
     def resolve_ties(self) -> int:
         """Give every tied copy to the session whose earliest record is earliest.

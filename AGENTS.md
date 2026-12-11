@@ -48,10 +48,9 @@ systemctl --user status cgw                      # the installed service
   waiting for the next unrelated write. A source directory that does not exist yet is retried
   every 5 s, which also picks up a re-pointed settings symlink.
 - **Extract** (pure functions): source JSON → flat `{"key.sub": value}` of tracked keys. Only
-  non-empty objects recurse. Empty `{}`/`[]` and `false`/`null` are kept as values (the flag-watch
-  hook learned this the hard way). A non-empty array is one leaf, not one leaf per index: all 24
-  array-valued flags are membership lists. 1,750 flags flatten to 2,095 keys.
-  A literal `.` in a key name is escaped (`a.b` → `a\.b`) so it cannot collide with a nested path.
+  non-empty objects recurse. Empty `{}`/`[]` and `false`/`null` are kept as values. A non-empty
+  array is one leaf (all 24 array flags are membership lists). A literal `.` in a key name is
+  escaped (`a.b` → `a\.b`) so it cannot collide with a nested path.
   A tracked container that is present but not an object raises `MalformedSource`: treating a
   truncated read as `{}` would wipe the state. The watch loop must catch it and skip the burst.
 - **Diff** (pure): type-strict, so `0` → `false` is a change; floats compare on their JSON form so
@@ -67,9 +66,8 @@ systemctl --user status cgw                      # the installed service
   a first prompt after, shows up. At startup: a real cause, else `startup_gap`.
 - **Transcripts**: the tree is ~1.1 GB, so only files whose mtime is near the change are opened,
   starting with their last 64 KB and reading further back only until the match window is covered
-  (cap 4 MB). A fixed tail lost real commands: measured against the real tree, several `/model`
-  entries had more than 64 KB appended within the window. A tail read usually starts mid-line;
-  that fragment is dropped, unless the cut lands exactly on the newline.
+  (cap 4 MB): a fixed tail lost real `/model` entries. A tail read's first partial line is dropped,
+  unless the cut lands exactly on the newline.
 - **Store**: SQLite at `~/.local/share/claude-growthbook-watcher/cgw.db`. Tables: `state` (last
   flat state per source) and `events` (ts, source, key, old, new, cc_version, fetched_at,
   attribution, detail). Diffs only, not full snapshots per write. In `events`, an absent key is
@@ -96,8 +94,7 @@ systemctl --user status cgw                      # the installed service
   Units run whichever `cgw` ran `install-unit`: use a `uv tool install` of `main`, never this
   checkout (editable `.venv`: a restart runs the checked-out branch, and a branch's migration
   would leave `main`'s code refusing the live database).
-  `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME`; the other way round, every
-  test that passed a temporary directory wrote into the real unit directory.
+  `unit_path()` takes an explicit `home` over `$XDG_CONFIG_HOME` (else tests write real units).
 - **Session metrics** (`cgw ingest`, ADR 0003 stage A; schema v2): `records.py` (pure, one parsed
   transcript record → facts: ids, counts, names, enum codes only, never text), `times.py`
   (`utc_iso`, the one stored timestamp form), `ingest.py` (walk `~/.claude/projects/**/*.jsonl`,
@@ -115,10 +112,9 @@ systemctl --user status cgw                      # the installed service
   `flagstate.py` (pure): `state_at(current, events_after)` undoes events newest first;
   `coverage(ts, runs)` is `before_log`/`observed`/`gap_quiet`/`gap_changed`/`down`. `cgw watch`
   writes a `collector_runs` row at start, the flag events its startup pass wrote, and a 60 s
-  `alive_at` heartbeat from the loop's own thread (only the latest run is trusted 120 s past it; an earlier run ends at its own `alive_at`). The
-  migration seeds one `reconstructed` run from the earliest flag `state.updated_at` to the newest sign of life, and resets transcript offsets so existing ties get resolved. `views.py`
-  holds the SQL views `flag_passes`, `requests_flagged`, `session_metrics`,
-  `session_model_metrics`; watermarks and coverage are computed there, never stored, and mirror
+  `alive_at` heartbeat from the loop's own thread (only the latest run is trusted 120 s past it;
+  an earlier run ends at its own `alive_at`). `views.py` holds the SQL views `flag_passes`,
+  `requests_flagged`, `session_metrics`, `session_model_metrics`; watermarks and coverage are computed there, never stored, and mirror
   `flagstate.coverage`. `cgw sessions` (`sessions_report.py`) reads them read-only. After each
   ingest `Store.resolve_ties` gives a copy held by several sessions at one ts to the session whose
   earliest record is earliest (smaller id on equal starts), from `tie_alternatives`.
@@ -128,7 +124,11 @@ systemctl --user status cgw                      # the installed service
   `account`, `keep` and `safeguards` contents are never read. Takes part in tie resolution.
   `backup.py` (Organon `sqlite-online-backup`): snapshot, integrity check, gzip, 0600, rename,
   prune (scrubbed copies rotate apart). The db directory must stay writable (WAL `-shm`), so the
-  backup unit never locks it. Later stages: `docs/STATUS.md`.
+  backup unit never locks it.
+- **Per-client flag state** (ADR 0006; schema v5): `writers.py` (pure) names each pass's writer
+  profile (kind from a 12-flag signature, plus version); `server` = changed since that profile's
+  last fetch, `flap` = undone within 10 min. `cgw ingest` rebuilds `flag_writers` and
+  `client_flag_changes` (events never rewritten); views add `client_*` columns. Later: STATUS.md.
 
 ## Non-negotiables
 

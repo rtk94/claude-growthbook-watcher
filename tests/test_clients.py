@@ -12,6 +12,7 @@ from claude_growthbook_watcher.clients import (
     classify_exe,
     client_start_times,
     describe_clients,
+    parse_clients,
     running_clients,
 )
 
@@ -156,6 +157,57 @@ class TestDescribeClients:
     def test_clients_found_despite_unreadable_processes_are_listed(self):
         scan = ClientScan([Client("cli", "2.1.341")], unreadable=3)
         assert describe_clients(scan) == "clients: cli 2.1.341 (3 processes unreadable)"
+
+
+class TestParseClients:
+    """The inverse of ``describe_clients``, read back from a stored event detail (ADR 0006)."""
+
+    @pytest.mark.parametrize(
+        "scan",
+        [
+            ClientScan([Client("cli", "2.1.341")]),
+            ClientScan([Client("cli", "2.1.341"), Client("cli", "2.1.341")]),
+            ClientScan([Client("desktop", "2.1.341"), Client("cli", "2.1.345")]),
+            ClientScan([Client("cli", None), Client("desktop", "2.1.341")]),
+            ClientScan([Client("cli", "2.1.341"), Client("vscode", "2.1.208")]),
+            ClientScan([Client("cli", "2.1.341")], unreadable=3),
+        ],
+    )
+    def test_round_trips_describe_clients(self, scan):
+        parsed = parse_clients(describe_clients(scan))
+        assert parsed is not None
+        assert sorted(parsed) == sorted(set(scan.clients))
+
+    def test_a_count_is_not_repeated(self):
+        assert parse_clients("clients: cli 2.1.341 x2, desktop 2.1.341") == (
+            Client("cli", "2.1.341"),
+            Client("desktop", "2.1.341"),
+        )
+
+    def test_a_question_mark_is_an_unknown_version(self):
+        assert parse_clients("clients: cli ?, desktop 2.1.341") == (
+            Client("cli", None),
+            Client("desktop", "2.1.341"),
+        )
+
+    def test_reads_the_segment_after_other_detail(self):
+        detail = "fetched_at moved forward; clients: cli ?, desktop 2.1.341"
+        assert parse_clients(detail) == (Client("cli", None), Client("desktop", "2.1.341"))
+
+    @pytest.mark.parametrize(
+        "detail",
+        [
+            None,
+            "",
+            "fetched_at moved forward",
+            "clients: unknown (no /proc)",
+            "clients: unknown (3 processes unreadable)",
+            "clients: none running",
+            "something; clients: none running",
+        ],
+    )
+    def test_no_usable_segment_is_none(self, detail):
+        assert parse_clients(detail) is None
 
 
 BOOT = 1_765_000_000  # /proc/stat btime, epoch seconds

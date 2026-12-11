@@ -114,3 +114,142 @@ class TestRender:
 
     def test_the_claude_code_version_is_shown_when_it_changes_meaning(self):
         assert "2.1.341" in "\n".join(render([event()], verbose=True))
+
+
+def writer(**kwargs) -> dict:
+    base = dict(
+        ts="2026-12-10T05:30:01+00:00", watermark=1, status="assigned", kind="cli",
+        version="2.1.341", how="nearest", votes="cli=12 desktop=0", changes=1,
+    )  # fmt: skip
+    return base | kwargs
+
+
+def lines_with(events, writers, verbose=True):
+    return render(events, verbose=verbose, writers=writers)
+
+
+class TestWriters:
+    def test_without_writers_the_output_is_byte_identical(self):
+        events = [
+            event(id=1),
+            event(id=2, key="flags.b"),
+            event(id=3, ts="2026-12-10T06:00:00+00:00"),
+        ]
+        for verbose in (False, True):
+            plain = render(events, verbose=verbose)
+            assert render(events, verbose=verbose, writers=None) == plain
+            assert render(events, verbose=verbose, writers={}) == plain
+
+    def test_without_v_the_writers_are_not_shown(self):
+        events = [event()]
+        w = {events[0].ts: writer()}
+        assert render(events, writers=w) == render(events)
+
+    def test_the_first_event_of_a_pass_is_annotated_once(self):
+        events = [event(id=1), event(id=2, key="flags.b")]
+        out = lines_with(events, {events[0].ts: writer()})
+        assert out.count("            writer: cli 2.1.341 (nearest); 1 change for this client") == 1
+        first = out.index("            writer: cli 2.1.341 (nearest); 1 change for this client")
+        assert out.index(next(line for line in out if "flags.b" in line)) > first
+
+    def test_each_pass_gets_its_own_line(self):
+        a = event(id=1)
+        b = event(id=2, ts="2026-12-10T06:00:00+00:00")
+        out = lines_with(
+            [a, b], {a.ts: writer(), b.ts: writer(kind="desktop", changes=3, how="launch")}
+        )
+        assert "            writer: desktop 2.1.341 (launch); 3 changes for this client" in out
+
+    def test_a_profile_start_has_no_change_count(self):
+        e = event()
+        out = lines_with([e], {e.ts: writer(changes=None)})
+        assert "            writer: cli 2.1.341 (nearest); profile start" in out
+
+    def test_zero_changes_is_plural(self):
+        e = event()
+        out = lines_with([e], {e.ts: writer(changes=0)})
+        assert "            writer: cli 2.1.341 (nearest); 0 changes for this client" in out
+
+    def test_an_ambiguous_kind_shows_the_votes(self):
+        e = event()
+        w = writer(
+            status="ambiguous_kind",
+            kind=None,
+            version=None,
+            how=None,
+            votes="cli=5 desktop=4",
+            changes=None,
+        )
+        assert "            writer: ambiguous (cli=5 desktop=4)" in lines_with([e], {e.ts: w})
+
+    def test_an_ambiguous_version_names_the_kind(self):
+        e = event()
+        w = writer(status="ambiguous_version", version=None, how=None, changes=None)
+        assert "            writer: cli, version unknown" in lines_with([e], {e.ts: w})
+
+    def test_not_a_fetch_shows_nothing(self):
+        e = event()
+        w = writer(status="not_a_fetch", kind=None, version=None, how=None, votes="", changes=None)
+        assert lines_with([e], {e.ts: w}) == render([e], verbose=True)
+
+    def test_an_event_without_a_pass_row_is_left_alone(self):
+        e = event()
+        assert lines_with([e], {"2020-01-01T00:00:00+00:00": writer()}) == render([e], verbose=True)
+
+
+class TestWritersFromTheDatabase:
+    @pytest.fixture
+    def db(self, tmp_path, monkeypatch):
+        import sqlite3
+
+        from claude_growthbook_watcher.store import Store
+
+        path = tmp_path / "cgw.db"
+        monkeypatch.setenv("CGW_DB", str(path))
+        with Store(path):
+            pass
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "INSERT INTO events (id, ts, source, key, old_json, new_json, attribution)"
+            " VALUES (1, '2026-12-10T05:30:01+00:00', 'flags', 'flags.a', 'false', 'true',"
+            " 'server')"
+        )
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_the_writer_line_comes_from_flag_writers(self, db, capsys):
+        import sqlite3
+
+        from claude_growthbook_watcher.cli import main
+
+        conn = sqlite3.connect(db)
+        conn.execute(
+            "INSERT INTO flag_writers (ts, watermark, status, kind, version, how, votes, changes)"
+            " VALUES ('2026-12-10T05:30:01+00:00', 1, 'assigned', 'desktop', '2.1.341', 'running',"
+            " 'cli=0 desktop=12', 2)"
+        )
+        conn.commit()
+        conn.close()
+        assert main(["report", "-v"]) == 0
+        out = capsys.readouterr().out
+        assert "writer: desktop 2.1.341 (running); 2 changes for this client" in out
+        assert main(["report"]) == 0
+        assert "writer:" not in capsys.readouterr().out
+
+    def test_a_database_without_the_table_still_reports_and_gains_no_table(self, db, capsys):
+        import sqlite3
+
+        from claude_growthbook_watcher.cli import main
+
+        conn = sqlite3.connect(db)
+        conn.execute("DROP TABLE flag_writers")
+        conn.commit()
+        conn.close()
+        assert main(["report", "-v"]) == 0
+        out = capsys.readouterr().out
+        assert "flags.a" in out and "writer:" not in out
+        conn = sqlite3.connect(db)
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        conn.close()
+        assert "flag_writers" not in tables

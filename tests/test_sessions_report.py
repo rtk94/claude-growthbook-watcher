@@ -10,7 +10,7 @@ from synthetic import SECRET, assistant, system, tool_use, user, write_subagent,
 from test_flag_views import EVENTS, RUNS
 
 from claude_growthbook_watcher.cli import main
-from claude_growthbook_watcher.sessions_report import _flags, _model
+from claude_growthbook_watcher.sessions_report import _cache_flags, _flags, _model
 
 # ADR reading: `cgw sessions [--since WHEN] [--project GLOB] [--model GLOB] [--limit N] [-v]` prints
 # a header line (mentions "ingest" and "<n> files"), then per local day a heading
@@ -24,6 +24,15 @@ from claude_growthbook_watcher.sessions_report import _flags, _model
 # to stderr and return 1; a database with no sessions prints a sentence and returns 0.
 
 Z = "2026-12-10T{}.000Z"
+
+CLIENT = {
+    "client_kind": "cli",
+    "client_coverage_start": "observed",
+    "client_coverage_settled": "observed",
+    "client_wm_start": 7,
+    "client_wm_settled": 9,
+    "client_changes_during": 1,
+}
 
 
 def blocks(out: str) -> dict[str, str]:
@@ -132,6 +141,23 @@ class TestFailuresAreSentences:
         assert not db.exists() and not db.with_name(db.name + "-wal").exists()
         assert str(db) in err and "Traceback" not in err + out
 
+    def test_a_database_one_version_behind_is_a_sentence_and_is_left_alone(
+        self, env, populated, capsys
+    ):
+        # The live db between installing a new build and the service upgrading it: its views
+        # lack the newer columns, so reading it would end in a traceback mid-report.
+        _, db = env
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
+        conn.commit()
+        conn.close()
+        before = hashlib.sha256(db.read_bytes()).hexdigest()
+        rc, out, err = run(capsys)
+        assert rc == 1
+        assert "version 4" in err and "cgw ingest" in err
+        assert "Traceback" not in err + out
+        assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+
     def test_a_version_1_database_is_a_sentence_and_is_left_alone(self, env, capsys):
         from test_store_v2 import V1_DDL
 
@@ -209,17 +235,75 @@ class TestOutput:
         assert "06:40" in block
 
     def test_flags_line_for_a_session_between_two_pushes(self, populated, capsys):
-        _, out, _ = run(capsys)
-        assert re.search(r"flags #2 \(settled #2, 1 pass during\)", blocks(out)["-home-user-proj"])
+        _, out, _ = run(capsys, "-v")
+        assert re.search(
+            r"cache flags #2 \(settled #2, 1 pass during\)", blocks(out)["-home-user-proj"]
+        )
 
     def test_flags_line_when_the_sessions_own_startup_caused_the_push(self, populated, capsys):
+        _, out, _ = run(capsys, "-v")
+        assert re.search(r"cache flags #0 \(settled #2,", blocks(out)["-home-user-ownproj"])
+
+    def test_the_client_line_is_the_default_and_the_cache_line_needs_v(self, populated, capsys):
+        # No writer rows in the fixture: the client state is not computed yet.
         _, out, _ = run(capsys)
-        assert re.search(r"flags #0 \(settled #2,", blocks(out)["-home-user-ownproj"])
+        block = blocks(out)["-home-user-proj"]
+        assert "flags pending ingest" in block and "cache flags" not in block
+        _, out, _ = run(capsys, "-v")
+        assert "flags pending ingest" in blocks(out)["-home-user-proj"]
 
     @pytest.mark.parametrize(("passes", "words"), [(0, "0 passes"), (1, "1 pass"), (2, "2 passes")])
     def test_pass_count_is_singular_only_for_one(self, passes, words):
         row = {"flags_wm_start": 2, "flags_wm_settled": 2, "flag_passes_during": passes}
-        assert _flags(row) == f"flags #2 (settled #2, {words} during)"
+        assert _cache_flags(row) == f"cache flags #2 (settled #2, {words} during)"
+
+    @pytest.mark.parametrize(
+        ("changes", "shown"),
+        [(0, "0 changes"), (1, "1 change"), (3, "3 changes")],
+    )
+    def test_client_line_counts_changes(self, changes, shown):
+        row = CLIENT | {"client_changes_during": changes}
+        assert _flags(row) == f"flags cli #7 (settled #9, {shown} during)"
+
+    def test_client_line_with_unknown_changes_omits_the_count(self):
+        assert _flags(CLIENT | {"client_changes_during": None}) == "flags cli #7 (settled #9)"
+
+    def test_desktop_kind_is_shown(self):
+        assert _flags(CLIENT | {"client_kind": "desktop"}).startswith("flags desktop #7 ")
+
+    @pytest.mark.parametrize(
+        ("coverage", "word"),
+        [
+            ("unmapped", "client?"),
+            ("pending", "pending ingest"),
+            ("no_state", "no client state"),
+            ("ambiguous", "writer?"),
+            ("before_log", "before log"),
+            ("gap_changed", "gap?"),
+            ("down", "down"),
+        ],
+    )
+    def test_uncovered_start_shows_a_reason_not_a_watermark(self, coverage, word):
+        row = CLIENT | {
+            "client_coverage_start": coverage,
+            "client_wm_start": None,
+            "client_wm_settled": None,
+            "client_coverage_settled": coverage,
+            "client_changes_during": None,
+        }
+        assert _flags(row) == f"flags {word}"
+
+    def test_uncovered_start_with_a_covered_settled_state(self):
+        row = CLIENT | {
+            "client_coverage_start": "no_state",
+            "client_wm_start": None,
+            "client_changes_during": 2,
+        }
+        assert _flags(row) == "flags no client state (settled #9, 2 changes during)"
+
+    def test_covered_start_with_an_uncovered_settled_state(self):
+        row = CLIENT | {"client_wm_settled": None, "client_coverage_settled": "ambiguous"}
+        assert _flags(row) == "flags cli #7 (settled writer?, 1 change during)"
 
     @pytest.mark.parametrize(
         ("model_switches", "effort_switches", "shown"),
@@ -245,7 +329,7 @@ class TestOutput:
     def test_unknown_coverage_shows_a_word_not_a_watermark(self, populated, capsys, project, word):
         _, out, _ = run(capsys)
         block = blocks(out)[f"-home-user-{project}"]
-        assert word in block and "flags #" not in block
+        assert word in block and "flags #" not in block  # the cache line is for -v
 
     def test_no_text_from_the_transcripts_is_shown(self, populated, capsys):
         _, out, err = run(capsys, "-v")

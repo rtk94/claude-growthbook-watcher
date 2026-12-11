@@ -54,3 +54,55 @@ def coverage(ts: str, runs: Sequence[Mapping[str, Any]]) -> str:
         if datetime.fromisoformat(run["started_at"]) > moment:
             return "gap_quiet" if run["startup_flag_events"] == 0 else "gap_changed"
     return "down"
+
+
+def client_coverage(
+    ts: str,
+    kind: str | None,
+    version: str | None,
+    writers: Sequence[Mapping[str, Any]],
+    runs: Sequence[Mapping[str, Any]],
+    passes: Sequence[Mapping[str, Any]],
+) -> tuple[str, int | None, str | None]:
+    """``(client_coverage, client_wm, client_state_ts)`` for a request (ADR 0006 section 3).
+
+    ``writers`` are ``flag_writers`` rows, ``runs`` ``collector_runs`` rows and ``passes``
+    ``flag_passes`` rows. The first rule that holds wins: ``unmapped``, the cache-level coverage
+    when it is not ``observed``/``gap_quiet``, ``pending`` (a pass at or before the request has a
+    higher watermark than every writer row), ``no_state``, ``ambiguous``, ``gap_changed``, else the
+    cache-level value. The watermark and state time are None unless the result is ``observed`` or
+    ``gap_quiet``. Timestamps compare as ``utc_iso`` strings. The SQL views in ``views.py`` mirror
+    this (``tests/test_client_views.py`` pins both).
+    """
+    if kind is None or version is None:
+        return "unmapped", None, None
+    cache = coverage(ts, runs)
+    if cache not in ("observed", "gap_quiet"):
+        return cache, None, None
+    # By watermark, not time: a clock step back gives a pass an older ts and a higher id.
+    assigned_up_to = max((w["watermark"] for w in writers), default=None)
+    if assigned_up_to is None or any(
+        p["watermark"] > assigned_up_to and p["ts"] <= ts for p in passes
+    ):
+        return "pending", None, None
+    mine = [
+        w
+        for w in writers
+        if w["status"] == "assigned"
+        and w["kind"] == kind
+        and w["version"] == version
+        and w["ts"] <= ts
+    ]
+    if not mine:
+        return "no_state", None, None
+    own = max(mine, key=lambda w: w["ts"])
+    for w in writers:
+        if own["ts"] < w["ts"] <= ts and (
+            w["status"] == "ambiguous_kind"
+            or (w["status"] == "ambiguous_version" and w["kind"] == kind)
+        ):
+            return "ambiguous", None, None
+    for run in runs:
+        if own["ts"] < run["started_at"] <= ts and run["startup_flag_events"] != 0:
+            return "gap_changed", None, None
+    return cache, own["watermark"], own["state_ts"]
