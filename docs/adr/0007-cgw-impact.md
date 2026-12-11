@@ -63,7 +63,9 @@ state before the group, after = the state the group wrote.
 
 Comparison is **within strata of `(model, effort)`**, never pooled: a pooled mean would show a
 "change" whenever the model mix moved. A stratum is used only if both sides have at least
-`--min-n` requests (default 30). Strata below that are counted and reported as `insufficient`,
+`--min-n` requests (default 30) spread over at least 3 sessions: with fewer, the session
+bootstrap below has nothing to resample and would report a falsely tight interval. A metric
+needs the same on its own recorded values (a request without one is skipped for that metric). Strata below that are counted and reported as `insufficient`,
 not dropped silently. Requests in the window between the previous fetch and the group's fetch are
 in neither side if the state they were served under is ambiguous (the existing `pending` and
 `unmapped` coverages already say so).
@@ -84,12 +86,59 @@ For each metric and stratum: the difference in medians (proportions for `stop_re
 bootstrap interval, resampling **sessions**, not requests, since requests within a session are
 not independent. Fixed seed, so the same data gives the same output.
 
-Bare intervals are not enough with several metrics per group: some will exclude zero by chance. So the
-same comparison also runs at **placebo points**: passes of the same profile with `changes = 0`
-(`flag_writers`; ADR 0006's validation found 9 of 51 passes). The placebo spread is printed beside the real one. A
-metric is reported `shifted` only if its interval excludes zero **and** its shift is larger than
-the largest placebo shift for that metric and stratum. With fewer than 3 usable placebo points
-the verdict is `unchecked`, not `shifted`.
+Bare intervals are not enough: a group has many cells (strata x metrics), and some will exclude
+zero by chance. Judging each cell against its own placebo counterpart does not fix that: in a
+reviewer's simulation of pure noise (36 cells, 3 or 9 placebos; script not kept) 15 to 19 of 20
+groups came out `shifted`.
+So the **group** is judged, on the largest standardised shift in it.
+
+- Each cell has `z = |delta| / sd`, where `sd` is the standard deviation of the bootstrap
+  differences. It puts metrics with different units, and real and placebo comparisons, on one scale.
+- **Placebo points** are passes of the same profile with `changes = 0` (`flag_writers`; ADR 0006's
+  validation found 9 of 51). Each is compared with the same function as the real change.
+- A placebo counts only if it has every cell the real group has (same stratum and metric), and
+  none of those cells has more sessions on either side than the real cell. Its statistic is the
+  largest `z` over exactly those cells, so both sides take a maximum over the same number of
+  cells. Placebos that are exact copies of one another count once.
+- A cell is `shifted` if its interval excludes zero and its `z` is larger than the largest
+  placebo statistic. If the placebos are fewer than 9 it is `unchecked`, not `shifted`: beating
+  every one of k exchangeable placebos has chance 1/(k+1) under no effect, so 9 is the smallest
+  number that gives 10%. A clear cell that does not beat the placebos is `no_evidence`.
+
+**Why the rules on placebos.** The guarantee holds only if the real comparison and each placebo
+are exchangeable, and `scripts/impact_null_sim.py` shows where it breaks. It draws every request
+from one distribution, so any `shifted` verdict is a false positive; 9 placebos, 6 cells, 150 to
+200 groups per row, nominal 10%:
+
+| real sessions / placebo sessions | without the session rule | with it |
+|---|---|---|
+| 6 / 6 | 8% | 8% |
+| 3 / 3 | | 7% |
+| 12 / 12 | | 9.5% |
+| 4 / 4 | | 11% |
+| 6 / 4 | | 5% (placebos with fewer sessions are conservative) |
+| 3 / 20 | 44% | 0% (no placebo counts, so `unchecked`) |
+| 6 / 20 | 21% | 0% |
+| 4 / 6 | | 0% (19% when up to 1.5 times the sessions was allowed) |
+| 9 copies of one placebo | 31% | 0% (counts once, so `unchecked`) |
+
+With few sessions the bootstrap standard deviation comes out too small, so `z` is inflated; a
+placebo with more sessions than the real group has a better-behaved `z` and loses too easily. A
+placebo with fewer sessions is conservative. With equal counts the rate matches the nominal one.
+With 36 cells (6 strata x 6 metrics), 9 placebos and equal counts: 7 of 60 groups `shifted` (11.7%, +/- 4%).
+
+Two conditions the code cannot check for itself. Placebos must not share requests with each
+other or with the real comparison: overlapping windows behave like the copies above. And the
+placebos must come from the same profile (kind and version), as in the list above; same profile
+does not make them the same size, since the window between two passes varies. Stage 3 must
+select placebos with disjoint request sets, from the same profile, and report how many
+placebos were counted out of how many offered.
+
+The comparison itself takes its seed and `--min-n` from options shared by real and placebo
+comparisons. The "sessions started after the change" filter (fact 4) applies to the real
+comparison, so the caller filters placebo samples the same way. A shift equal to the largest
+placebo shift is not `shifted`. Placebos need only `z`, so they may use fewer resamples (200)
+than the real comparison (1000): `sd` is noisier but unbiased.
 
 Verdicts per group: `shifted`, `no_evidence`, `insufficient`, `suspect`, `unchecked`. There is no
 "caused". The output header says the comparison is observational.
