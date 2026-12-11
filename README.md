@@ -174,6 +174,33 @@ sqlite3 -readonly ~/.local/share/claude-growthbook-watcher/cgw.db \
 the cache, including one client overwriting the other's set. Use `client_flag_changes` to see
 what the server actually changed for a client.
 
+### Status line
+
+`cgw status` says whether the collector is running and what it has caught lately. It exits 0 when
+the collector is running, so scripts can check it. `--line` prints one coloured segment for
+Claude Code's status line:
+
+```text
+cgw ● 12Δ/24h · last 2h · 3?      running: 12 server flag changes (per key) in 24 h, newest 2 h
+                                  ago, 3 changes in 7 days whose cause is still unknown
+cgw ✗ down 14m                    no heartbeat for 14 minutes
+```
+
+"Running" means the latest heartbeat is under 120 s old. The flag figures come from
+`client_flag_changes`, so they update when `cgw ingest` runs. Starting `cgw` takes about 0.1 s, and
+Claude Code redraws the status line often, so cache the output. In a `statusLine` command script:
+
+```bash
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/cgw-statusline
+if (( $(date +%s) - $(stat -c %Y "$cache" 2>/dev/null || echo 0) >= 30 )); then
+  tmp=$(mktemp "$cache.XXXXXX")   # one per caller: several sessions may refresh at once
+  timeout 2 cgw status --line >"$tmp" 2>/dev/null
+  [ -s "$tmp" ] || echo 'cgw ✗ no output' >"$tmp"   # timed out, or cgw not on PATH
+  mv -f "$tmp" "$cache"
+fi
+printf '%s' "$(cat "$cache" 2>/dev/null)"
+```
+
 ## How it works
 
 ```mermaid

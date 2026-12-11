@@ -2,9 +2,11 @@
 
 import argparse
 import logging
+import os
 import shutil
 import sqlite3
 import sys
+from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
 
@@ -15,6 +17,8 @@ from .report import parse_since, query_writers, render
 from .sessions_report import query_sessions
 from .sessions_report import render as render_sessions
 from .sources import resolve_sources
+from .status import gather, is_active, render_line
+from .status import render as render_status
 from .store import SCHEMA_VERSION, Event, Store, default_db_path
 from .unit import UnitExists, install_unit
 from .watch import DEFAULT_DEBOUNCE, Collector, watch_loop
@@ -114,6 +118,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=_counting_number, metavar="N", help="at most N sessions, the newest"
     )
 
+    status = subcommands.add_parser(
+        "status", help="is the collector running, and what has it caught lately"
+    )
+    _add_common(status, suppress=True)
+    status.add_argument(
+        "--line",
+        action="store_true",
+        help="one coloured line for a status bar (NO_COLOR turns colour off)",
+    )
+
     backup = subcommands.add_parser(
         "backup", help="write a consistent, gzipped copy of the database and prune old copies"
     )
@@ -154,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report(db_path, args)
     if args.command == "sessions":
         return _sessions(db_path, args)
+    if args.command == "status":
+        return _status(db_path, line=args.line)
     with Store(db_path) as store:
         collector = Collector(store=store, sources=resolve_sources())
         if args.once:
@@ -246,6 +262,39 @@ def _sessions(db_path: Path, args: argparse.Namespace) -> int:
     for line in lines:
         print(line)
     return 0
+
+
+def _status(db_path: Path, *, line: bool) -> int:
+    """Exit 0 when the collector is running, else 1. With ``--line``, stdout always gets one line,
+    even on failure, so a status bar shows *why* rather than going blank."""
+    color = line and not os.environ.get("NO_COLOR")
+
+    def fail(short: str, long: str) -> int:
+        if line:
+            print(f"\x1b[31mcgw ✗ {short}\x1b[0m" if color else f"cgw ✗ {short}")
+        else:
+            print(long, file=sys.stderr)
+        return 1
+
+    if not db_path.exists():
+        return fail("no database", f"no database at {db_path}; is the cgw service installed?")
+    now = datetime.now(UTC)
+    try:
+        with Store(db_path, read_only=True) as store:
+            if store.schema_version() < 3:  # no `collector_runs` before v3
+                return fail("old schema", f"{db_path} predates collector runs; run `cgw ingest`")
+            status = gather(store, now)
+    except RuntimeError as exc:  # a schema newer than this build
+        return fail("upgrade cgw", f"cannot read {db_path}: {exc}")
+    except (sqlite3.DatabaseError, OSError, ValueError) as exc:
+        # ValueError: a timestamp `fromisoformat` rejects. Still a line, never a traceback.
+        return fail("unreadable", f"cannot read {db_path}: {exc}")
+    if line:
+        print(render_line(status, now, color=color))
+    else:
+        for text in render_status(status, now):
+            print(text)
+    return 0 if is_active(status, now) else 1
 
 
 def _backup(db_path: Path, args: argparse.Namespace) -> int:
