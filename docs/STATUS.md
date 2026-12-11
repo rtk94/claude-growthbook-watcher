@@ -10,8 +10,10 @@
    - Stage C (done): `report`, `unit`, service enabled and verified live.
 2. **Behavior data**: per-session metrics from `~/.claude/projects/**/*.jsonl` (model, effort,
    tokens, tool calls, turns, compactions, errors), joined to the flag state at session start.
-3. **Inference**: flip clustering, before/after comparisons with sample sizes, flag-string diffs
-   between Claude Code binaries.
+3. **Inference** (in progress): flip clustering, before/after comparisons with sample sizes,
+   flag-string diffs between Claude Code binaries.
+   - Flip clustering and before/after (`cgw impact`, ADR 0007): built, merged, and starved of data.
+   - Flag-string diffs between binaries: not started.
 
 ## Log
 
@@ -218,3 +220,21 @@
   snippet, an impossible-pid temp name that crashed before printing (also fixed in the Organon
   crash-safe-files entry), the cache not keyed by database, a killed refresh giving two lines,
   and an upgrade left running without a restart.
+- 2026-12-11: `cgw impact` (ADR 0007, #37 to #40). Compares CLI requests before and after each
+  `server` change group, in (model, effort, main/subagent) strata with at least 30 requests and 3
+  sessions per side, interval from a bootstrap over sessions. A group is judged as a whole: its
+  largest standardised shift (`z`) must beat the same statistic in every placebo, and `shifted`
+  needs 9 placebos (beating k exchangeable placebos has chance 1/(k+1) under no effect). Groups of
+  20 or more keys, or that mostly undo a nearby group, are marked `suspect`: they look like account
+  switches (#26), unproven. A placebo is one state split at a no-change pass, one per state.
+  Reviews found and fixed:
+  - a per-cell placebo rule that called noise `shifted` in 15 to 19 of 20 groups (now a group-level
+    maximum);
+  - placebos with more sessions than the real group, or duplicated, inflating false positives to
+    44% and 31% (now excluded; `scripts/impact_null_sim.py` reproduces the rates);
+  - a placebo design that assumed a no-change pass separates before from after (it does not);
+  - a session counted as new when a prompt preceded its first request;
+  - paths no test reached (placebos in `analyse`, the command options, the `--since` scope).
+  Live result, read-only: 39 cli groups, 36 `insufficient`, 3 `suspect`; no stratum has 3 sessions
+  on each side and each version has at most 2 placebo splits, so nothing can be judged yet.
+  Follow-ups: #31 (slow `session_metrics`), fact 4 (do running sessions re-read flags?), #26, #27.
