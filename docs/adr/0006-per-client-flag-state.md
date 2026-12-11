@@ -155,8 +155,9 @@ cache-level view.
 1. `unmapped`: `client_kind` or `cc_version` is NULL (`sdk-cli`, empty, VS Code, older records).
 2. The cache-level `coverage` when it is not `observed` or `gap_quiet` (`before_log`,
    `gap_changed`, `down`).
-3. `pending`: `flag_writers` is empty, or a flag pass at or before `r.ts` is newer than its newest
-   row. That pass has not been assigned yet; it will be by the next `cgw ingest`.
+3. `pending`: `flag_writers` is empty, or a flag pass at or before `r.ts` has a higher watermark
+   (`MAX(events.id)`) than every `flag_writers` row (by id, not ts, since a clock step back gives a
+   pass an older ts and a higher id). That pass has not been assigned yet; it will be by the next `cgw ingest`.
 4. `no_state`: the profile has no assigned pass yet. The request never borrows another client's
    set, nor another version's.
 5. `ambiguous`: between the profile's pass and `r.ts` there is an `ambiguous_kind` pass, or an
@@ -169,7 +170,8 @@ cache-level view.
 `state_at(current, events with id > client_wm)` rebuilds it exactly. `session_metrics` gains the
 same columns at `start_ts` and `settled_ts`. They use the session's kind and its first request's
 `cc_version`, and add `client_changes_during`: the number of distinct `server` change timestamps
-for that profile in `(start_ts, end_ts]`.
+for that profile in `(start_ts, end_ts]`. It is NULL, not 0, when the session's start coverage is
+`unmapped` or `pending`: the count cannot be known.
 
 ### 4. Derived at query time, never by rewriting events
 

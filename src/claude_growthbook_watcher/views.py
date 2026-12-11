@@ -3,8 +3,10 @@
 Timestamps are all ``utc_iso`` form, so string order is time order, and a point 60 s or 120 s
 later is the whole-second part moved and the fraction kept as text (SQLite's date functions
 round to milliseconds, which would carry 59.9999995 into the next second). ``coverage`` mirrors
-``flagstate.coverage``.
+``flagstate.coverage``; the ``client_*`` columns mirror ``flagstate.client_coverage`` (ADR 0006).
 """
+
+from .writers import ENTRYPOINT_KINDS
 
 _VIEWS = (
     "flag_passes",
@@ -49,6 +51,46 @@ def _watermark(coverage: str, t: str) -> str:
     END"""
 
 
+def _kind_of(entrypoint: str) -> str:
+    """``sessions.entrypoint`` to a client kind, from the one table the writer rebuild uses."""
+    arms = " ".join(f"WHEN '{e}' THEN '{k}'" for e, k in ENTRYPOINT_KINDS.items())
+    return f"CASE {entrypoint} {arms} END"
+
+
+def _profile_pass(t: str, kind: str, version: str) -> str:
+    """ts of the newest assigned pass of ``(kind, version)`` at or before ``t``, else NULL."""
+    return f"""CASE WHEN {kind} IS NOT NULL AND {version} IS NOT NULL THEN (
+        SELECT w.ts FROM flag_writers w WHERE w.kind = {kind} AND w.version = {version}
+        AND w.status = 'assigned' AND w.ts <= {t} ORDER BY w.ts DESC LIMIT 1) END"""
+
+
+def _client_coverage(t: str, kind: str, version: str, cache: str, pass_ts: str) -> str:
+    """ADR 0006 section 3, rules 1 to 7 in order. ``pass_ts`` is ``_profile_pass`` of the same
+    arguments, as a column of the enclosing select."""
+    return f"""CASE
+        WHEN {kind} IS NULL OR {version} IS NULL THEN 'unmapped'
+        WHEN {cache} NOT IN ('observed', 'gap_quiet') THEN {cache}
+        WHEN NOT EXISTS (SELECT 1 FROM flag_writers)
+             OR (SELECT MIN(e.ts) FROM events e WHERE e.source = 'flags'
+                 AND e.id > (SELECT MAX(watermark) FROM flag_writers)) <= {t} THEN 'pending'
+        WHEN {pass_ts} IS NULL THEN 'no_state'
+        WHEN EXISTS (SELECT 1 FROM flag_writers a WHERE a.ts > {pass_ts} AND a.ts <= {t}
+                     AND (a.status = 'ambiguous_kind'
+                          OR (a.status = 'ambiguous_version' AND a.kind = {kind})))
+             THEN 'ambiguous'
+        WHEN EXISTS (SELECT 1 FROM collector_runs c WHERE c.started_at > {pass_ts}
+                     AND c.started_at <= {t}
+                     AND (c.startup_flag_events IS NULL OR c.startup_flag_events <> 0))
+             THEN 'gap_changed'
+        ELSE {cache}
+    END"""
+
+
+def _client_column(column: str, coverage: str, pass_ts: str) -> str:
+    return f"""CASE WHEN {coverage} IN ('observed', 'gap_quiet')
+        THEN (SELECT w.{column} FROM flag_writers w WHERE w.ts = {pass_ts}) END"""
+
+
 _TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
            "thinking_tokens")  # fmt: skip
 
@@ -90,9 +132,27 @@ def statements() -> tuple[str, ...]:
     flag_passes = """CREATE VIEW flag_passes AS
         SELECT ts, MAX(id) AS watermark, COUNT(*) AS changes
         FROM events WHERE source = 'flags' GROUP BY ts"""
+    # The cache-level coverage is the costly part (a scan of the runs per row), and SQLite would
+    # otherwise copy its expression into every column that mentions it. MATERIALIZED (SQLite
+    # 3.35) computes it once per row.
     requests_flagged = f"""CREATE VIEW requests_flagged AS
-        SELECT x.*, {_watermark("x.coverage", "x.ts")} AS flags_wm
-        FROM (SELECT r.*, {_coverage("r.ts")} AS coverage FROM requests r) x"""
+        WITH a AS MATERIALIZED (
+            SELECT r.*, {_kind_of("s.entrypoint")} AS client_kind,
+                   {_coverage("r.ts")} AS coverage
+            FROM requests r LEFT JOIN sessions s ON s.session_id = r.session_id)
+        SELECT c.*,
+               {_client_column("watermark", "c.client_coverage", "c.client_pass_ts")}
+                   AS client_wm,
+               {_client_column("state_ts", "c.client_coverage", "c.client_pass_ts")}
+                   AS client_state_ts
+        FROM (SELECT b.*,
+                     {
+        _client_coverage("b.ts", "b.client_kind", "b.cc_version", "b.coverage", "b.client_pass_ts")
+    } AS client_coverage
+              FROM (SELECT a.*, {_watermark("a.coverage", "a.ts")} AS flags_wm,
+                           {_profile_pass("a.ts", "a.client_kind", "a.cc_version")}
+                               AS client_pass_ts
+                    FROM a) b) c"""
     session_base = f"""CREATE VIEW session_base AS
         SELECT b.session_id, s.project, s.entrypoint, s.derived_from, s.derived_via,
                s.cost_usd, s.lines_added, s.lines_removed,
@@ -142,14 +202,57 @@ def statements() -> tuple[str, ...]:
             FROM tool_calls tc LEFT JOIN tool_results tr ON tr.tool_use_id = tc.tool_use_id
             GROUP BY tc.session_id) t ON t.session_id = b.session_id"""
     session_metrics = f"""CREATE VIEW session_metrics AS
+        WITH z AS MATERIALIZED (
+            SELECT g.*, {_kind_of("g.entrypoint")} AS client_kind,
+                   (SELECT q.cc_version FROM requests q
+                    WHERE q.session_id = g.session_id ORDER BY q.ts LIMIT 1)
+                       AS client_version,
+                   {_coverage("g.start_ts")} AS coverage_start,
+                   {_coverage("g.settled_ts")} AS coverage_settled
+            FROM session_base g)
         SELECT y.*,
                {_watermark("y.coverage_start", "y.start_ts")} AS flags_wm_start,
                {_watermark("y.coverage_settled", "y.settled_ts")} AS flags_wm_settled,
                (SELECT COUNT(*) FROM flag_passes p
-                WHERE p.ts > y.start_ts AND p.ts <= y.end_ts) AS flag_passes_during
-        FROM (SELECT z.*, {_coverage("z.start_ts")} AS coverage_start,
-                     {_coverage("z.settled_ts")} AS coverage_settled
-              FROM session_base z) y"""
+                WHERE p.ts > y.start_ts AND p.ts <= y.end_ts) AS flag_passes_during,
+               {_client_column("watermark", "y.client_coverage_start", "y.client_pass_start")}
+                   AS client_wm_start,
+               {_client_column("state_ts", "y.client_coverage_start", "y.client_pass_start")}
+                   AS client_state_start,
+               {_client_column("watermark", "y.client_coverage_settled", "y.client_pass_settled")}
+                   AS client_wm_settled,
+               CASE WHEN y.client_coverage_start NOT IN ('unmapped', 'pending') THEN (
+                   SELECT COUNT(DISTINCT f.ts) FROM client_flag_changes f
+                   WHERE f.kind = y.client_kind AND f.version = y.client_version
+                   AND f.status = 'server' AND f.ts > y.start_ts AND f.ts <= y.end_ts) END
+                   AS client_changes_during
+        FROM (SELECT x.*,
+                     {
+        _client_coverage(
+            "x.start_ts",
+            "x.client_kind",
+            "x.client_version",
+            "x.coverage_start",
+            "x.client_pass_start",
+        )
+    }
+                         AS client_coverage_start,
+                     {
+        _client_coverage(
+            "x.settled_ts",
+            "x.client_kind",
+            "x.client_version",
+            "x.coverage_settled",
+            "x.client_pass_settled",
+        )
+    }
+                         AS client_coverage_settled
+              FROM (SELECT z.*,
+                           {_profile_pass("z.start_ts", "z.client_kind", "z.client_version")}
+                               AS client_pass_start,
+                           {_profile_pass("z.settled_ts", "z.client_kind", "z.client_version")}
+                               AS client_pass_settled
+                    FROM z) x) y"""
     session_model_metrics = f"""CREATE VIEW session_model_metrics AS
         SELECT session_id, model, COUNT(*) AS requests,
                COALESCE(SUM(agent_id IS NULL), 0) AS requests_main,

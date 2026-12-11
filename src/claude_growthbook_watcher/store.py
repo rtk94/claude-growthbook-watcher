@@ -160,7 +160,8 @@ _V4 = (
 )
 
 # ADR 0006: who wrote each flag pass. Derived tables, rebuilt whole by `cgw ingest`; no transcript
-# fact is new, so the offsets are left alone. The views gain their client columns in stage 3.
+# fact is new, so the offsets are left alone. The views are recreated here (they are only ever
+# created by a migration) so that they gain their client columns (stage 3).
 _V5 = (
     """
     CREATE TABLE IF NOT EXISTS flag_writers (
@@ -176,6 +177,9 @@ _V5 = (
         PRIMARY KEY (ts, key)
     ) WITHOUT ROWID
     """,
+    # The views look runs up by start time for every row.
+    "CREATE INDEX IF NOT EXISTS collector_runs_started ON collector_runs (started_at)",
+    *_view_statements(),
 )
 
 _MIGRATIONS = (_V1, _V2, _V3, _V4, _V5)
