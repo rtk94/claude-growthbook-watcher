@@ -15,6 +15,7 @@ dependencies = [
 
 [project.scripts]
 cgw = "claude_growthbook_watcher.cli:main"
+cgw-statusline = "claude_growthbook_watcher.statusline:main"
 
 [build-system]
 requires = ["uv_build>=0.11.7,<0.12.0"]

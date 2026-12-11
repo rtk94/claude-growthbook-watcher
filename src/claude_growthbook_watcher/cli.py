@@ -17,7 +17,7 @@ from .report import parse_since, query_writers, render
 from .sessions_report import query_sessions
 from .sessions_report import render as render_sessions
 from .sources import resolve_sources
-from .status import gather, is_active, render_line
+from .status import Unavailable, fail_line, is_active, read_status, render_line
 from .status import render as render_status
 from .store import SCHEMA_VERSION, Event, Store, default_db_path
 from .unit import UnitExists, install_unit
@@ -268,33 +268,20 @@ def _status(db_path: Path, *, line: bool) -> int:
     """Exit 0 when the collector is running, else 1. With ``--line``, stdout always gets one line,
     even on failure, so a status bar shows *why* rather than going blank."""
     color = line and not os.environ.get("NO_COLOR")
-
-    def fail(short: str, long: str) -> int:
-        if line:
-            print(f"\x1b[31mcgw ✗ {short}\x1b[0m" if color else f"cgw ✗ {short}")
-        else:
-            print(long, file=sys.stderr)
-        return 1
-
-    if not db_path.exists():
-        return fail("no database", f"no database at {db_path}; is the cgw service installed?")
     now = datetime.now(UTC)
-    try:
-        with Store(db_path, read_only=True) as store:
-            if store.schema_version() < 3:  # no `collector_runs` before v3
-                return fail("old schema", f"{db_path} predates collector runs; run `cgw ingest`")
-            status = gather(store, now)
-    except RuntimeError as exc:  # a schema newer than this build
-        return fail("upgrade cgw", f"cannot read {db_path}: {exc}")
-    except (sqlite3.DatabaseError, OSError, ValueError) as exc:
-        # ValueError: a timestamp `fromisoformat` rejects. Still a line, never a traceback.
-        return fail("unreadable", f"cannot read {db_path}: {exc}")
+    found = read_status(db_path, now)
+    if isinstance(found, Unavailable):
+        if line:
+            print(fail_line(found.short, color=color))
+        else:
+            print(found.long, file=sys.stderr)
+        return 1
     if line:
-        print(render_line(status, now, color=color))
+        print(render_line(found, now, color=color))
     else:
-        for text in render_status(status, now):
+        for text in render_status(found, now):
             print(text)
-    return 0 if is_active(status, now) else 1
+    return 0 if is_active(found, now) else 1
 
 
 def _backup(db_path: Path, args: argparse.Namespace) -> int:

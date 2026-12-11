@@ -5,7 +5,6 @@ Only diffs are stored, never a snapshot per write: Claude Code rewrites its 300 
 """
 
 import json
-import os
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -15,6 +14,7 @@ from typing import Any, Self
 
 from .clients import parse_clients
 from .diff import MISSING, Change
+from .paths import default_db_path as default_db_path  # re-exported: cli, tests
 from .records import Facts
 from .sqlite_setup import connect_reader, connect_writer, write
 from .times import utc_iso
@@ -358,15 +358,6 @@ class WriterStats:
     flaps: int = 0  # change rows marked flap, so a pair counts 2
 
 
-def default_db_path() -> Path:
-    """``$CGW_DB``, else ``$XDG_DATA_HOME``, else ``~/.local/share``."""
-    override = os.environ.get("CGW_DB")
-    if override:
-        return Path(override)
-    data_home = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
-    return Path(data_home) / "claude-growthbook-watcher" / "cgw.db"
-
-
 class Store:
     """The event log and last-known state.
 
@@ -374,7 +365,9 @@ class Store:
     running alongside ``cgw watch``.
     """
 
-    def __init__(self, path: Path | str, *, read_only: bool = False) -> None:
+    def __init__(
+        self, path: Path | str, *, read_only: bool = False, busy_timeout_ms: int | None = None
+    ) -> None:
         self.path = Path(path)
         self.read_only = read_only
         self.tally = WriteTally()  # running totals over this connection's write_facts calls
@@ -383,7 +376,14 @@ class Store:
         self._counted_moves: set[tuple[str, str]] = set()  # moved by a write that was counted
         self._sessions_before: dict[str, tuple | None] = {}
         self.uncounted_moves = 0  # net owner changes of the last `resolve_ties` no write counted
-        self._conn = connect_reader(self.path) if read_only else connect_writer(self.path)
+        # A shorter timeout is for readers that must answer fast (the status line); None keeps
+        # the default.
+        timeout = {} if busy_timeout_ms is None else {"busy_timeout_ms": busy_timeout_ms}
+        self._conn = (
+            connect_reader(self.path, **timeout)
+            if read_only
+            else connect_writer(self.path, **timeout)
+        )
         self._conn.row_factory = sqlite3.Row
         try:
             self._check_version() if read_only else self._migrate()
