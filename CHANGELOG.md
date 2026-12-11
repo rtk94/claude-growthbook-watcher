@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cgw --version` prints the installed version (long form only: `-v` is `--verbose`).
+
 ## [0.2.0] - 2026-12-10
 
 First tagged release. Adds per-session metrics from Claude Code's transcripts, joined to the
