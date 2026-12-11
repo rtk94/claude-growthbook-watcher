@@ -28,10 +28,12 @@ from .impact import (
     suspect_reasons,
 )
 from .impact_data import (
+    Placebo,
     impact_metrics,
     load_groups,
     load_samples,
     load_zero_change_passes,
+    nearest,
     split_placebos,
     state_of,
 )
@@ -102,6 +104,7 @@ def analyse(
     zero = load_zero_change_passes(store, kind)
     metrics = impact_metrics(loaded.stop_reasons)
     placebo_cache: dict[tuple[str, str, str], Comparison] = {}
+    all_splits: dict[str, list[Placebo]] = {}
     results = []
     for g in shown:
         before_state, after_state = state_of(store, g.prev_ts), state_of(store, g.ts)
@@ -115,10 +118,12 @@ def analyse(
             results.append(GroupResult(g, why, *sides, None, None, 0))
             continue
         real = compare(before, after, metrics, min_n=min_n, resamples=resamples)
-        splits = split_placebos(
-            loaded.by_state, zero,
-            exclude_states={s for s in (before_state, after_state) if s}, version=g.version,
-        )  # fmt: skip
+        if g.version not in all_splits:  # one split per state, whichever change asks
+            all_splits[g.version] = split_placebos(
+                loaded.by_state, zero, exclude_states=(), version=g.version
+            )
+        own = {before_state, after_state}
+        splits = nearest([p for p in all_splits[g.version] if p.state not in own], g.ts)
         placebos = []
         for p in splits:
             key = (g.version, p.state, p.split_ts)

@@ -10,12 +10,14 @@ from test_writers_store import Log, iso, seed_session, sig_state
 from claude_growthbook_watcher.diff import MISSING
 from claude_growthbook_watcher.impact import Sample
 from claude_growthbook_watcher.impact_data import (
+    MAX_PLACEBOS,
     Placebo,
     decode,
     impact_metrics,
     load_groups,
     load_samples,
     load_zero_change_passes,
+    nearest,
     split_placebos,
     state_of,
 )
@@ -341,3 +343,26 @@ def test_a_request_exactly_at_the_split_belongs_to_the_after_half():
     )
     assert [x.ts for x in placebo.before] == [iso(160)]
     assert [x.ts for x in placebo.after] == [iso(210), iso(280)]
+
+
+def placebo_at(minute):
+    return Placebo(iso(minute), iso(minute), (), ())
+
+
+def test_the_nearest_placebos_are_kept_oldest_first():
+    found = [placebo_at(m) for m in (10, 50, 90, 130, 170, 210)]
+    kept = nearest(found, iso(100), limit=3)
+    assert [p.split_ts for p in kept] == [iso(50), iso(90), iso(130)]
+
+
+def test_nearest_keeps_everything_under_the_limit_and_the_default_is_thirty():
+    found = [placebo_at(m) for m in (10, 50)]
+    assert nearest(found, iso(100), limit=5) == found
+    assert MAX_PLACEBOS == 30
+    assert len(nearest([placebo_at(m) for m in range(40)], iso(0))) == 30
+
+
+def test_equally_near_placebos_are_chosen_the_same_way_every_time():
+    found = [placebo_at(m) for m in (80, 120)]  # both 20 minutes from 100
+    assert [p.split_ts for p in nearest(found, iso(100), limit=1)] == [iso(80)]
+    assert [p.split_ts for p in nearest(found[::-1], iso(100), limit=1)] == [iso(80)]
