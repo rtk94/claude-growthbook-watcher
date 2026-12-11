@@ -166,3 +166,23 @@
   flips (6 keys per pass: `true` in the CLI's set, `false` in Desktop's), not server changes.
   Also fixed `cgw sessions` wording (#14). Released as v0.2.0, the first tag; the pinned install
   from the tag was checked in a throwaway environment.
+- 2026-12-10: after v0.2.0. The journal no longer says "the rest to server" for a pass of only
+  client switches (#20), and `cgw --version` exists (#22). ADR 0005 and #24 (closes #21) attribute
+  settings changes made through Claude Code's own prompts. The 19:47 UTC change of every
+  `modelSettings.*.autoCompactWindow` from `"auto"` to 1000000 was logged `unknown`: the user had
+  accepted a startup prompt, and the transcript holds no record of it. Two findings shaped the
+  design. Claude Code keeps per-account lists of who was asked and who answered
+  (`lowerAutoWindow*` in `~/.claude.json`); cgw now tracks their lengths only, as source
+  `prompts`, and a window change within 15 s of an answer is `prompt`. And Claude Code creates a
+  session's transcript at its first prompt (40 of 40 recent files within 1 s), so a startup change
+  cannot be explained when it is recorded: an `unknown` settings change is held 5.5 min and
+  refined to `prompt` or `session_start` (a Claude Code process started in the 10 min before, and
+  a first prompt within 5 min after). Refinement is the one update to stored events: `unknown`
+  only, once, keeping the detail. Two reviews: the first caught that a startup pass would match
+  an answer and an edit made days apart; the second that "edit a setting, then launch claude"
+  would have matched, hence the launch condition (process start times from `/proc/<pid>/stat`,
+  readable inside the sandbox). Verified on copies of the real files (10 window changes →
+  `prompt`, no account id in the database) and by replay: the 19:47 change resolves to
+  `session_start` (launch 80 s before, first prompt 33 s after), while a control and an
+  edit-then-launch shape resolve to nothing. Deployed at `cbc7f30`: the `prompts` baseline holds 4
+  counts and wrote no events. Not yet seen live: a real `prompt` or `session_start`.
