@@ -59,7 +59,7 @@ change?" has an answer with a timestamp and a likely cause.
 
   | Attribution | Meaning |
   |---|---|
-  | `server` | The flag cache was refetched with new flags |
+  | `server` | The flag cache was refetched with new flags (see the next point for what changed per client) |
   | `client_switch` | The flag cache was refetched, but by a different Claude Code client: the change undoes a fetch from the last 6 hours. The CLI and Claude Desktop share the cache and get different flags ([ADR 0004](docs/adr/0004-client-switch-attribution.md)) |
   | `command` | A `/model` or `/effort` command in a session transcript within 15 s of the write |
   | `prompt` | You accepted one of Claude Code's own prompts, such as the offer to change the auto-compact window. Claude Code keeps a list of the accounts that answered; `cgw` stores only its length ([ADR 0005](docs/adr/0005-prompt-attribution.md)) |
@@ -67,6 +67,12 @@ change?" has an answer with a timestamp and a likely cause.
   | `startup_gap` | The change happened while `cgw` wasn't running |
   | `unknown` | None of the above |
 
+- **Tells Claude Code clients apart.** The CLI and Claude Desktop share one flag cache but are
+  served different flag sets, so the cache flips between them about once an hour. `cgw ingest`
+  assigns each fetch to the client and version that wrote it, and keeps a flag timeline per client.
+  A per-client `server` change means that client's own flags changed since its previous fetch.
+  On the author's machine this turned 4,013 cache-level changes in one day into 228 real ones
+  ([ADR 0006](docs/adr/0006-per-client-flag-state.md)).
 - **Reports** a timeline you can filter by key, source and time.
 - **Runs as a systemd user service** that mounts Claude Code's files read-only.
 
@@ -76,7 +82,7 @@ Requirements: Linux, Python 3.13+, [uv](https://docs.astral.sh/uv/). systemd is 
 running in the background.
 
 ```bash
-uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher@v0.2.0
+uv tool install --python 3.13 git+https://github.com/rtk94/claude-growthbook-watcher@v0.3.0
 cgw watch --once               # one pass: record a baseline, print what changed, exit
 cgw install-unit               # write the systemd user units (does not start them)
 systemctl --user daemon-reload
@@ -136,16 +142,37 @@ or dropped (`-`) against the first. `cgw backup` uses SQLite's online backup, so
 the watcher and ingest run; it writes `cgw-<UTC stamp>.db.gz` with mode 0600 and checks integrity
 before writing. Restore with `gunzip -c cgw-<stamp>.db.gz > cgw.db` while the service is stopped.
 
-The flags line shows `before log`, `gap?` or `down` when the collector was not watching and the
-flag state is unknown. `--model GLOB` and `--limit N` also work.
+The flags line shows the flag state of the session's own client, for example
+`flags cli #4840 (settled #4840, 0 changes during)`: the watermark of that client's latest fetch
+when the session started, once it settled, and how many server changes that client got during
+the session. When the state can't be known it says why instead:
+
+| Shown | Meaning |
+|---|---|
+| `before log`, `gap?`, `down` | The collector was not watching, so the flag state is unknown |
+| `client?` | The session's client has no known flag set (for example the Agent SDK) |
+| `pending ingest` | A newer fetch hasn't been assigned to a client yet; the next `cgw ingest` does it |
+| `no client state` | This client and version hadn't fetched yet; another client's flags are never borrowed |
+| `writer?` | A fetch in between couldn't be assigned, so it might have been this client's |
+
+`-v` adds the cache-level line (`cache flags ...`): the state of the shared cache, whichever
+client wrote it. `cgw report -v` also names the writer of each flag pass, for example
+`writer: desktop 2.1.335 (only); 6 changes for this client`. `--model GLOB` and `--limit N` also
+work.
 
 The database is `~/.local/share/claude-growthbook-watcher/cgw.db`. Set `CGW_DB` or pass `--db` to
 use another path. It's plain SQLite, so you can query it directly:
 
 ```bash
+# the last 10 real server changes, per client (filled in by `cgw ingest`)
 sqlite3 -readonly ~/.local/share/claude-growthbook-watcher/cgw.db \
-  "SELECT ts, key, old_json, new_json FROM events WHERE attribution = 'server' ORDER BY ts DESC LIMIT 10"
+  "SELECT ts, kind, version, key, old_json, new_json FROM client_flag_changes
+   WHERE status = 'server' ORDER BY ts DESC LIMIT 10"
 ```
+
+`events` is the raw log of the shared cache. Its `server` label counts every refetch that changed
+the cache, including one client overwriting the other's set. Use `client_flag_changes` to see
+what the server actually changed for a client.
 
 ## How it works
 
@@ -172,6 +199,10 @@ flowchart LR
   time going backwards is a restored backup, not a push. Settings changes are matched against
   `/model` and `/effort` entries in recent session transcripts, read from the end and only as far
   back as needed.
+- **Per client.** Each flag fetch is assigned to a client kind from 12 flags whose values always
+  differ between the CLI and Desktop, and to a version from launches and running processes.
+  Changes are then diffed against that same client's previous fetch. Stored events are never
+  rewritten: the per-client tables are rebuilt from them on every `cgw ingest`.
 - **Fail safe.** A source that is missing, half-written or malformed is skipped with the stored
   state intact, never treated as "everything was deleted".
 
@@ -192,13 +223,13 @@ Found a way `cgw` could write to or leak from those files? Please report it priv
 
 ## Project status
 
-**Version 0.1.0. Phase 1 is complete and in daily use. Phase 2 is two-thirds done: ingest, the
-flag join and `cgw sessions` work; scheduling, request settings and backup are next.**
+**Version 0.3.0. Phases 1 and 2 are complete and in daily use, including per-client flag state.
+Phase 3, evidence about what individual flags do, is next.**
 
 | Phase | What | Status |
 |---|---|---|
 | 1. Collector | Watch, diff, attribute, report, systemd service | ✅ Done, running as a service |
-| 2. Session metrics | Per-request metrics from transcripts, joined to the flag state | 🚧 In progress ([#1](https://github.com/rtk94/claude-growthbook-watcher/issues/1)) |
+| 2. Session metrics | Per-request metrics from transcripts, joined to each client's flag state | ✅ Done |
 | 3. Inference | Evidence about what individual flags do | 📋 Planned ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2)) |
 
 Known limitations:
@@ -217,6 +248,8 @@ Known limitations:
 - [x] Flag join: link every request to the flag state in effect, with collector coverage tracking
 - [x] `cgw sessions`: per-session metrics report
 - [x] Ingest on a timer, request settings (betas, limits, thinking mode), `cgw backup`
+- [x] Per-client flag state: join each request to its own client's flags, not the shared cache's
+  ([#19](https://github.com/rtk94/claude-growthbook-watcher/issues/19))
 
 **Phase 3: inference** ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2))
 
