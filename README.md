@@ -74,6 +74,11 @@ change?" has an answer with a timestamp and a likely cause.
   On the author's machine this turned 4,013 cache-level changes in one day into 228 real ones
   ([ADR 0006](docs/adr/0006-per-client-flag-state.md)).
 - **Reports** a timeline you can filter by key, source and time.
+- **Shows in your status line** whether the collector is running and what it caught lately
+  (`cgw status`, `cgw-statusline`).
+- **Compares requests around each flag change** (`cgw impact`, experimental): per model and
+  effort, with sample sizes and uncertainty. On a young log it mostly says there isn't enough data
+  yet, and says why ([ADR 0007](docs/adr/0007-cgw-impact.md)).
 - **Runs as a systemd user service** that mounts Claude Code's files read-only.
 
 ## Install
@@ -174,6 +179,34 @@ sqlite3 -readonly ~/.local/share/claude-growthbook-watcher/cgw.db \
 the cache, including one client overwriting the other's set. Use `client_flag_changes` to see
 what the server actually changed for a client.
 
+### Before and after a flag change (experimental)
+
+```bash
+cgw impact                                  # one line per server change, with its verdict
+cgw impact -v --since 7d --key 'flags.tengu_*'   # keys, strata, intervals and placebo detail
+cgw impact --new-sessions-only              # after a change, count only sessions that started after it
+```
+
+For each `server` change of the CLI, `cgw impact` compares the requests served under the flags
+before it with those served under the flags after it. It compares like with like (same model,
+same effort, main agent or subagent) and never pools them. The uncertainty comes from resampling
+whole sessions, because requests in one session are not independent. Keys that changed in one
+fetch are one change, never credited one by one.
+
+A verdict is evidence about your log, not a cause:
+
+| Verdict | Meaning |
+|---|---|
+| `insufficient` | Too little data: a stratum needs 30 requests and 3 sessions on each side |
+| `no_evidence` | Nothing moved beyond what chance and the placebos allow |
+| `unchecked` | A shift with a clear interval, but fewer than 9 placebos to check it against |
+| `shifted` | A shift that exceeds every placebo (comparisons where nothing changed) |
+| `suspect` | A large change, or one that mostly undoes a nearby change: it looks like a switch of account, not a rollout. Skipped unless you pass `--include-suspect` |
+
+Expect `insufficient` on a log of days. A placebo is one state of the same client version, split at a
+fetch that changed nothing; nine are needed, so `shifted` takes weeks of traffic.
+It opens the database read-only.
+
 ### Status line
 
 `cgw status` says whether the collector is running and what it has caught lately. It exits 0 when
@@ -255,14 +288,15 @@ Found a way `cgw` could write to or leak from those files? Please report it priv
 
 ## Project status
 
-**Version 0.3.0. Phases 1 and 2 are complete and in daily use, including per-client flag state.
-Phase 3, evidence about what individual flags do, is next.**
+**Version 0.4.0. Phases 1 and 2 are complete and in daily use, including per-client flag state.
+Phase 3, evidence about what individual flags do, has started: `cgw impact` is built and needs
+more data before it can say anything.**
 
 | Phase | What | Status |
 |---|---|---|
 | 1. Collector | Watch, diff, attribute, report, systemd service | ✅ Done, running as a service |
 | 2. Session metrics | Per-request metrics from transcripts, joined to each client's flag state | ✅ Done |
-| 3. Inference | Evidence about what individual flags do | 📋 Planned ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2)) |
+| 3. Inference | Evidence about what individual flags do | 🚧 Started: `cgw impact` (experimental), waiting on data ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2)) |
 
 Known limitations:
 
@@ -285,8 +319,10 @@ Known limitations:
 
 **Phase 3: inference** ([#2](https://github.com/rtk94/claude-growthbook-watcher/issues/2))
 
-- [ ] Cluster flags that flip together, so effects aren't misattributed
-- [ ] Before/after comparisons for a flag flip, with sample sizes
+- [ ] Cluster flags that flip together, so effects aren't misattributed (keys changed in one fetch
+  are already one change in `cgw impact`; grouping repeated changes is not built)
+- [x] Before/after comparisons for a flag flip, with sample sizes: `cgw impact`
+  ([ADR 0007](docs/adr/0007-cgw-impact.md)); it needs weeks of traffic to give a verdict
 - [ ] Flag-string diffs between Claude Code binaries
 
 **Platform and packaging**

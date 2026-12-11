@@ -6,6 +6,29 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-11
+
+### Added
+
+- `cgw status [--line]`: whether the collector is running (exit 0 when it is) and what it caught
+  lately: per-client `server` changes in 24 hours, the newest one, and `unknown` causes in 7
+  days. `cgw-statusline` prints the same line, cached for 30 seconds and read with the standard
+  library only, for a status bar (18 to 24 ms on a cache hit). It always prints one line and exits 0.
+- `cgw impact` (experimental, [#2], [ADR 0007](docs/adr/0007-cgw-impact.md)): compares CLI
+  requests before and after each per-client `server` change, within model, effort and
+  main-agent/subagent strata, with a bootstrap over sessions and a placebo check. Verdicts:
+  `shifted`, `unchecked`, `no_evidence`, `insufficient` and `suspect`. Options: `--key`,
+  `--since`, `--kind`, `--min-n`, `--include-suspect`, `--new-sessions-only`, `-v`. It reads the
+  database read-only. On a log of days every change reads `insufficient` (3 sessions per side and
+  9 placebos are needed); that is the honest answer, and the output shows the counts.
+- `scripts/impact_null_sim.py` (how often noise is called `shifted`) and
+  `scripts/synthetic_year.py` (build a synthetic database and time `cgw impact` on it).
+
+### Notes
+
+- No schema change: 0.4.0 reads and writes the same schema v5 database as 0.3.0.
+- On a synthetic year, `cgw impact --since 30d` takes 3 to 6 seconds.
+
 ## [0.3.0] - 2026-12-11
 
 ### Added
@@ -88,9 +111,11 @@ First public version.
 - `cgw report`: change timeline grouped by local day, filterable by key, source, time and count.
 - `cgw install-unit`: writes a systemd user unit that mounts Claude Code's files read-only.
 
-[Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/rtk94/claude-growthbook-watcher/releases/tag/v0.2.0
+[#2]: https://github.com/rtk94/claude-growthbook-watcher/issues/2
 [#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
 [#19]: https://github.com/rtk94/claude-growthbook-watcher/issues/19
 [#21]: https://github.com/rtk94/claude-growthbook-watcher/issues/21

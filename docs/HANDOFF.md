@@ -15,23 +15,26 @@ shortage, not a bug; the output shows the counts. The live service is unchanged 
     mutation checks that the fixes' tests kill.
   - Live, read-only: `uv run cgw impact` in 0.6 s, the counts above; the three `suspect` groups are
     the 10:17 and 19:45 UTC groups of 2026-12-10 and 17:52 UTC of 2026-12-11.
+  - Performance gate (ADR 0007 Decision 7): on synthetic years from `scripts/synthetic_year.py`,
+    `--since 30d` takes 3.2 s (realistic change rate) and 5.8 s (long states, comparisons in full).
+    It was 14 s and 21 s before placebo splits were made once and capped at 30 per change.
   - `scripts/impact_null_sim.py` reproduces the ADR's false-positive table (about 10% at equal
     session counts, 0% when placebos are mismatched or duplicated and so excluded).
 - Built, not verified:
   - Any `unchecked`, `no_evidence` or `shifted` verdict on real data: none has ever been produced.
-  - Performance on the synthetic year (ADR gate: under 10 s for `--since 30d`).
   - ADR fact 4: whether a running session re-reads flags from the cache.
   - Whether a split inside one state is exchangeable with a change between two states.
 - The installed tool (`~/.local/bin/cgw`, 0.3.0) predates `cgw impact`; reinstall (below).
 
 ## Next step
-#31: `session_metrics` is ~67 s on a synthetic year, mostly `session_base`. Fix it before Phase 3
+After the release PR (v0.4.0: changelog, README, version bump) is merged: tag and publish it
+(`gh release create v0.4.0 --title v0.4.0 --notes-file` the 0.4.0 section of `CHANGELOG.md`), as
+for v0.3.0. Then #31: `session_metrics` is ~67 s on a synthetic year, mostly `session_base`. Fix it before Phase 3
 runs over months (`cgw impact` itself does not use it). Reproduce on the synthetic year first.
 
 ## Then
 - Reinstall and restart: `uv tool install --force --python 3.13
   "git+https://github.com/rtk94/claude-growthbook-watcher@main"`, then `systemctl --user restart cgw`.
-- Time `cgw impact --since 30d` on the synthetic year against the ADR gate.
 - Re-run `cgw impact -v` once the log has weeks of traffic; look for groups with 3 or more
   sessions per side, then for 9 placebos. Try `--new-sessions-only` beside the default.
 - Fact 4: one controlled observation (a live session across a known flag change).
