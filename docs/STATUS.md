@@ -151,3 +151,18 @@
   requests with a safeguards count, peak memory 859 MB. The first timer-driven run at 15:45 read
   1 file, wrote 56 rows and peaked at 16 MB in 0.1 s. The first `cgw-backup` run wrote a 0600
   gzip that restores at v4 and passes `integrity_check`.
+- 2026-12-10: flag flapping traced to two clients, not the server. Claude Desktop's bundled Claude
+  Code and the CLI share `~/.claude.json` but are served different flag sets, so each hourly fetch
+  undid the other's: 28 large "server" passes alternated strictly between two sets. Confirmed with
+  a controlled repeat on one account (both 2.1.341): Desktop wrote 69 changes, the CLI's next fetch
+  reversed 68 of them exactly, Desktop's next fetch made 68 again. ADR 0004 and #16 add
+  `client_switch` (a pass undoing at least 5 changes, and at least half its own, of a pass in the
+  last 6 h) and list the running clients on every flag event. Under the service sandbox every
+  `/proc/<pid>/exe` read fails with EACCES, so the scan falls back to `cmdline` (found by the
+  review, reproduced with `systemd-run`). Replayed against the real log: 26 of 38 passes become
+  `client_switch`; events recorded before the deploy keep their `server` label. Verified live:
+  Desktop's 23:21 UTC fetch was recorded as 68 `client_switch` events naming the pass it undid and
+  `clients: cli ?, desktop 2.1.341`. All 216 `tengu_velvet_hammer_*` events so far are these
+  flips (6 keys per pass: `true` in the CLI's set, `false` in Desktop's), not server changes.
+  Also fixed `cgw sessions` wording (#14). Released as v0.2.0, the first tag; the pinned install
+  from the tag was checked in a throwaway environment.
