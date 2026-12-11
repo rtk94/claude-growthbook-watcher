@@ -101,12 +101,13 @@ in order:
 
 1. `launch`: sessions of this kind whose first record is in `(T, T + 5 min]`. If they all have
    one version, use it. Claude Code fetches at startup, before the first prompt is written.
-2. `running`: the pass's `clients:` list names exactly one known version of this kind. In
+2. `running`: the pass's `clients:` list names exactly one version of this kind, and it is
+   known. An unknown (`?`) process of the kind could be the writer, so it blocks the rule. In
    practice this is Desktop only, because the sandbox records the CLI as `cli ?`.
 3. Candidates:
    - When the kind has an earlier pass: its last resolved version, plus the versions of its
-     requests in `(previous pass of this kind, T + 5 min]`, plus the versions of its profiles seen
-     in the last 24 h.
+     requests in `(last assigned pass of this kind, T + 5 min]`, plus the versions of its
+     profiles seen in the last 24 h.
    - For the kind's first pass: the version of its latest request in `[T − 24 h, T]`.
 
    Then:
@@ -127,7 +128,8 @@ states. The first pass of a profile is `profile_start`, with no changes. Pass st
 Each per-profile change is a row of `client_flag_changes` with status:
 
 - `flap` when the same profile's next change to that key, within **10 minutes**, restores the old
-  value. Both changes of the pair get `flap`. The only case in the log is `tengu_quiet_badger`,
+  value. Both changes of the pair get `flap`. Pairs are disjoint: a toggle 0 → 1 → 0 → 1 within
+  the window gives `flap`, `flap`, `server`, keeping the net change. The only case in the log is `tengu_quiet_badger`,
   true → false → true at 21:22:48 and 21:22:53 on Desktop 2.1.341, while Desktop was restarting.
   The server does not roll back within seconds: the rollbacks it did make (`tengu_dapper_glen`,
   `tengu_stateful_gosling`, `tengu_foamy_pond`) took 2 to 5 hours and showed up in both clients.
