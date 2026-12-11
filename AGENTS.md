@@ -59,12 +59,12 @@ systemctl --user status cgw                      # the installed service
   the order seen.
 - **Attribution**: a flag change with a fetch time that moved *forward* → `server`, unless it undoes
   a pass from the last 6 h → `client_switch` (clients share the cache; ADR 0004). Flag events list
-  the clients running (`/proc/*/exe`). `cc_version` is the installed CLI, not the writer. A fetch
-  time going backwards is a restored backup. Settings changes → auditd record when available
-  (**detection only**, no parsing; ADR 0001); else a `/model` or `/effort` entry in a session
-  transcript within 15 s either side, as the write and append race; else, per key, a prompt marker
-  that grew within 15 s → `prompt` (`prompts` source: `lowerAutoWindow*` list lengths, never their
-  account ids; ADR 0005); else `unknown`. At startup: a real cause, else `startup_gap`.
+  running clients. `cc_version` is the installed CLI, not the writer. A fetch time going backwards
+  is a restored backup. Settings changes → auditd record when available (detection only; ADR 0001);
+  else a `/model` or `/effort` entry in a session transcript within 15 s either side; else, per key,
+  a prompt marker that grew within 15 s → `prompt` (source `prompts`, ADR 0005); else `unknown`,
+  held 5.5 min and refined (`refine.py`, the only event update) if an answer, or a launch before and
+  a first prompt after, shows up. At startup: a real cause, else `startup_gap`.
 - **Transcripts**: the tree is ~1.1 GB, so only files whose mtime is near the change are opened,
   starting with their last 64 KB and reading further back only until the match window is covered
   (cap 4 MB). A fixed tail lost real commands: measured against the real tree, several `/model`

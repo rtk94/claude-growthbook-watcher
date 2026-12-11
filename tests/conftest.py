@@ -38,3 +38,4 @@ def no_real_proc(monkeypatch):
     """No test reads the real machine's processes: the collector sees no clients unless a test
     passes its own scan."""
     monkeypatch.setattr(watch, "running_clients", lambda: ClientScan([]))
+    monkeypatch.setattr(watch, "client_start_times", lambda: [])

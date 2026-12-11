@@ -12,6 +12,10 @@ All notable changes are recorded here. The format follows
   instead of `unknown` ([#21]). The first known prompt is the offer to change the auto-compact
   window. A new `prompts` source tracks the length of the lists in `~/.claude.json` where Claude
   Code records who was asked and who answered; the account ids in them are never stored.
+- A settings change made after a Claude Code process launched and before that new session's
+  first prompt is refined from `unknown` to `session_start` once the session's transcript appears
+  (within 5.5 minutes), since Claude Code only creates the transcript at the first prompt. The one
+  case where a stored event changes: only `unknown` events, only once, keeping their detail.
 - `cgw --version` prints the installed version (long form only: `-v` is `--verbose`).
 
 ### Fixed

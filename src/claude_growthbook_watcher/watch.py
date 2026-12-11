@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -21,13 +22,14 @@ from .attribute import (
     audit_available,
     find_reversal,
 )
-from .clients import ClientScan, describe_clients, running_clients
+from .clients import ClientScan, client_start_times, describe_clients, running_clients
 from .diff import Change, diff_states
 from .extract import FLAGS, PROMPTS, SETTINGS, MalformedSource
 from .prompts import PROMPT_PASS_DETAIL, match_prompt
+from .refine import REFINE_FOR, SessionOpening, latest_launch, match_session_start
 from .sources import Source, SourceUnavailable, read_json, resolve_sources
 from .store import Store
-from .transcripts import recent_command_events
+from .transcripts import recent_command_events, session_openings
 from .version import claude_code_version
 
 log = logging.getLogger(__name__)
@@ -45,6 +47,21 @@ DEFAULT_HEARTBEAT = 60.0
 #: Longest a tracked change may wait while other activity keeps arriving. The flag cache lives in
 #: $HOME, which is busy, so an unlucky stream of unrelated events must not defer a pass forever.
 DEFAULT_MAX_WAIT = 5.0
+
+#: How often the loop looks for the cause of an ``unknown`` settings change it is still holding.
+REFINE_INTERVAL = 10.0
+
+
+@dataclass
+class _Unexplained:
+    """An ``unknown`` settings pass that may still be refined (ADR 0005, layer 2)."""
+
+    when: datetime
+    #: Event id per key, for the keys not explained yet.
+    ids: dict[str, int]
+    #: The latest Claude Code process start shortly before the change, if any.
+    launched: datetime | None = None
+
 
 #: How long to block when nothing is pending, so `stop` is noticed promptly.
 _IDLE_TICK = 0.2
@@ -81,6 +98,9 @@ class Collector:
         self._skipped_now: set[str] = set()
         self._skipped = False
         self._retries = 0
+        #: Held in memory only: a restart gives up on them, and they stay ``unknown``.
+        self._unexplained: list[_Unexplained] = []
+        self._last_refine = 0.0
 
     def collect_all(self, startup: bool = False) -> int:
         """Collect every source. Returns the number of events written."""
@@ -179,6 +199,8 @@ class Collector:
             overrides=overrides,
         )
         self._fetched_ms[source.name] = fetched_ms
+        if source.name == SETTINGS and attribution.kind == "unknown":
+            self._hold_unexplained(now)
         rest = len(changes) - len(overrides)
         kinds = "/".join(sorted({kind for kind, _ in overrides.values()}))
         if overrides and not rest:
@@ -218,6 +240,76 @@ class Collector:
         note = f" ({STARTUP_NOTE})" if startup else ""
         switch = ("client_switch", f"{reversal.detail}{note}; {clients}")
         return detail, dict.fromkeys(reversal.keys, switch)
+
+    def _hold_unexplained(self, now: datetime) -> None:
+        """Keep this pass's ``unknown`` events, so a cause seen later can still be given.
+
+        Found by this pass's exact timestamp, not an id range, so another writer's rows (a
+        ``cgw watch --once`` beside the service) are never taken for ours. The latest Claude Code
+        launch before the change is read now: by the time the session's transcript appears, the
+        process may be gone.
+        """
+        stamp = now.isoformat()
+        written = self.store.query_events(source=SETTINGS, since=stamp)
+        ids = {e.key: e.id for e in written if e.ts == stamp and e.attribution == "unknown"}
+        if not ids:
+            return
+        launched = latest_launch(now, client_start_times())
+        self._unexplained.append(_Unexplained(when=now, ids=ids, launched=launched))
+
+    def maybe_refine(self, clock: Callable[[], float] = time.monotonic) -> None:
+        """Run :meth:`refine` at most every ``REFINE_INTERVAL`` seconds, and only when needed."""
+        if not self._unexplained:
+            return
+        now = clock()
+        if now - self._last_refine < REFINE_INTERVAL:
+            return
+        self._last_refine = now
+        self.refine()
+
+    def refine(self, now: datetime | None = None) -> int:
+        """Give a cause to held ``unknown`` settings events that can now be explained: a prompt
+        answer stored after them (``prompt``), or a session that has since shown its first prompt
+        after a recent launch (``session_start``). Gives up on each after ``REFINE_FOR``, whether
+        or not the attempt worked. Returns events changed."""
+        now = datetime.now(UTC) if now is None else now
+        if not self._unexplained:
+            return 0
+        openings: list[SessionOpening] | None = None
+        changed = 0
+        still: list[_Unexplained] = []
+        for held in self._unexplained:
+            try:
+                if openings is None and any(h.launched for h in self._unexplained):
+                    since = min(h.when for h in self._unexplained)
+                    openings = session_openings(since, home=self.home)
+                changed += self._refine_one(held, openings or [])
+            except Exception:  # noqa: BLE001 - one bad entry must not block or keep the others
+                log.exception("refining an unknown settings change failed")
+            if held.ids and now - held.when <= REFINE_FOR:
+                still.append(held)
+        self._unexplained = still
+        if changed:
+            log.info("settings: %d earlier unknown change(s) given a cause", changed)
+        return changed
+
+    def _refine_one(self, held: _Unexplained, openings: list[SessionOpening]) -> int:
+        changed = 0
+        answers = self.store.query_events(
+            source=PROMPTS, since=(held.when - DEFAULT_WINDOW).isoformat()
+        )
+        for key, event_id in list(held.ids.items()):
+            found = match_prompt(key, held.when, answers)
+            if found is not None:
+                changed += self.store.refine_events([event_id], found.kind, found.detail)
+                del held.ids[key]
+        if held.ids:
+            found = match_session_start(held.when, openings, launched=held.launched)
+            if found is not None:
+                ids = list(held.ids.values())
+                changed += self.store.refine_events(ids, found.kind, found.detail)
+                held.ids.clear()
+        return changed
 
     def _prompt_overrides(
         self, attribution: Attribution, changes: list[Change], now: datetime, *, startup: bool
@@ -345,6 +437,7 @@ def watch_loop(
         last_rewatch = time.monotonic()
         while not stop.is_set():
             beat.maybe()
+            _safely(collector.maybe_refine)
             # Wait a short tick so `stop` is honoured promptly; once a tracked file has been
             # touched, wait out the quiet period instead, so one burst becomes one pass.
             timeout_ms = int((debounce if pending_since else _IDLE_TICK) * 1000)
@@ -407,6 +500,7 @@ def _poll_loop(
         else:
             beat.after_pass(ok=_safely(collector.collect_all))
         beat.maybe()
+        _safely(collector.maybe_refine)
         stop.wait(min(interval, beat.interval))
 
 

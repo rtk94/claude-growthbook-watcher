@@ -1,6 +1,7 @@
 """Which Claude Code clients are running, from /proc/<pid>/exe (ADR 0004)."""
 
 import os
+from datetime import UTC, datetime
 
 import pytest
 
@@ -9,6 +10,7 @@ from claude_growthbook_watcher.clients import (
     ClientScan,
     classify_argv0,
     classify_exe,
+    client_start_times,
     describe_clients,
     running_clients,
 )
@@ -154,3 +156,45 @@ class TestDescribeClients:
     def test_clients_found_despite_unreadable_processes_are_listed(self):
         scan = ClientScan([Client("cli", "2.1.341")], unreadable=3)
         assert describe_clients(scan) == "clients: cli 2.1.341 (3 processes unreadable)"
+
+
+BOOT = 1_765_000_000  # /proc/stat btime, epoch seconds
+
+
+def fake_stat(pid: str, start_ticks: int) -> str:
+    """/proc/<pid>/stat: the command name may hold spaces and parentheses, starttime is field 22."""
+    rest = ["S"] + ["0"] * 18 + [str(start_ticks)] + ["0"] * 10
+    return f"{pid} (claude (x) y) " + " ".join(rest)
+
+
+class TestClientStartTimes:
+    @pytest.fixture
+    def proc(self, tmp_path):
+        (tmp_path / "stat").write_text(f"cpu 1 2 3\nbtime {BOOT}\nprocesses 9\n")
+
+        def add(pid: str, target: str, ticks: int) -> None:
+            (tmp_path / pid).mkdir()
+            (tmp_path / pid / "exe").symlink_to(target)
+            (tmp_path / pid / "stat").write_text(fake_stat(pid, ticks))
+
+        add("100", "/home/user/.local/share/claude/versions/2.1.341", 8000)
+        add("200", "/home/user/.config/Claude/claude-code/2.1.341/abc/claude", 500)
+        add("300", "/usr/bin/bash", 100)
+        return tmp_path
+
+    def test_every_client_process_start_time(self, proc):
+        assert sorted(client_start_times(proc, hz=100)) == [
+            datetime.fromtimestamp(BOOT + 5, UTC),
+            datetime.fromtimestamp(BOOT + 80, UTC),
+        ]
+
+    def test_a_process_without_a_readable_stat_is_skipped(self, proc):
+        (proc / "100" / "stat").unlink()
+        assert client_start_times(proc, hz=100) == [datetime.fromtimestamp(BOOT + 5, UTC)]
+
+    def test_no_boot_time_means_no_start_times(self, proc):
+        (proc / "stat").write_text("cpu 1 2 3\n")
+        assert client_start_times(proc, hz=100) == []
+
+    def test_a_missing_proc_means_no_start_times(self, tmp_path):
+        assert client_start_times(tmp_path / "nope", hz=100) == []

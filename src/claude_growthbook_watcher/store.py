@@ -340,6 +340,24 @@ class Store:
     def close(self) -> None:
         self._conn.close()
 
+    def refine_events(self, ids: Sequence[int], attribution: str, detail: str | None) -> int:
+        """Give a better cause to events still ``unknown`` (ADR 0005). Returns how many changed.
+
+        The one way a stored event changes: only from ``unknown``, so a cause once found is never
+        replaced, and a second refinement of the same event is a no-op. The new detail is appended
+        to any detail the event had, which is kept.
+        """
+        if not ids:
+            return 0
+        marks = ", ".join("?" * len(ids))
+        with write(self._conn) as conn:
+            cursor = conn.execute(
+                f"UPDATE events SET attribution = ?, detail = COALESCE(detail || '; ', '') || ? "
+                f"WHERE attribution = 'unknown' AND id IN ({marks})",
+                [attribution, detail, *ids],
+            )
+            return cursor.rowcount
+
     def latest_event_id(self) -> int:
         """The highest event id, or 0 when there are none."""
         row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS id FROM events").fetchone()
