@@ -10,14 +10,20 @@ at a no-change pass and compares the halves.
 """
 
 import json
+from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime
+from typing import Any, Final
 
 from .diff import MISSING
 from .impact import ChangeGroup, Metric, Sample, ServerChange, group_changes
 from .store import Store
+
+#: A change is judged against at most this many placebos, the nearest in time to it. More placebos
+#: only make `shifted` harder to reach (chance 1/(k+1)); the nearest also drift least.
+MAX_PLACEBOS: Final = 30
 
 
 def decode(text: str | None) -> Any:
@@ -158,15 +164,26 @@ def split_placebos(
         if v != version or state in exclude_states or not samples:
             continue
         samples = sorted(samples, key=lambda x: x.ts)
-        best: Placebo | None = None
+        times = [x.ts for x in samples]
+        best_at: int | None = None
+        best_split = ""
         for split in passes:
-            before = tuple(x for x in samples if x.ts < split)
-            after = tuple(x for x in samples if x.ts >= split)
-            if not before or not after:
-                continue
-            gap = abs(len(before) - len(after))
-            if best is None or gap < abs(len(best.before) - len(best.after)):
-                best = Placebo(state, split, before, after)
-        if best is not None:
-            found.append(best)
+            at = bisect_left(times, split)  # requests before the split come first
+            if at == 0 or at == len(samples):
+                continue  # one half would be empty
+            if best_at is None or abs(len(samples) - 2 * at) < abs(len(samples) - 2 * best_at):
+                best_at, best_split = at, split
+        if best_at is not None:
+            found.append(
+                Placebo(state, best_split, tuple(samples[:best_at]), tuple(samples[best_at:]))
+            )
     return found
+
+
+def nearest(placebos: Sequence[Placebo], ts: str, limit: int = MAX_PLACEBOS) -> list[Placebo]:
+    """The `limit` placebos whose split lies closest in time to `ts`, oldest first."""
+    at = datetime.fromisoformat(ts)
+    ranked = sorted(
+        placebos, key=lambda p: (abs(datetime.fromisoformat(p.split_ts) - at), p.split_ts)
+    )
+    return sorted(ranked[:limit], key=lambda p: p.split_ts)

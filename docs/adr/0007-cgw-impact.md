@@ -168,14 +168,31 @@ after the drop.
 The pure logic (grouping, suspect rule, stratified comparison, bootstrap, verdict) is in
 `impact.py` and takes plain rows. `impact_data.py` holds all the SQL (groups, samples,
 placebo splits); `impact_report.py` walks the groups and formats the result. A placebo comparison
-is computed once and reused for every group, at 200 resamples against 1,000 for the real one.
+is computed once and reused for every group, at 200 resamples against 1,000 for the real one. A
+change uses at most the 30 placebos nearest in time.
 
 ### 7. Performance gate
 
 `session_metrics` takes about 67 s on a synthetic year (#31). `cgw impact` reads
 `requests_flagged`, not `session_metrics`, so it does not wait on #31. Its own cost is checked
 against the same synthetic year before release; the target is under 10 s for `--since 30d`.
-On the live log (39 cli groups, 2,890 samples) it takes 0.6 s; the synthetic year is not yet run.
+Measured on synthetic years built by `scripts/synthetic_year.py build` (365 days, about 52 flag
+passes and 200 requests a day, as in #31) and timed with `... time DB --since 30d`:
+
+| | first build | now |
+|---|---|---|
+| realistic change rate (3,205 groups; every comparison too thin to run) | 14 s | 3.2 s |
+| long states (191 groups; comparisons run in full) | 21 s | 5.8 s |
+| long states, whole year (`--since` not given) | 171 s | 39 s |
+| realistic change rate, whole year | | 5.7 s |
+
+Two causes, both fixed. Placebo splits were recomputed for every group (85% of the time at the
+realistic rate); they are now made once per version. And every other state of the profile was a
+placebo, each needing its own bootstrap; a change now uses at most the 30 nearest in time
+(`MAX_PLACEBOS`, chosen before the "no more sessions than the real group" rule, so fewer than 30
+may count). A fixed k does not break the 1/(k+1) guarantee; more placebos only make `shifted`
+harder to reach, and the nearest in time drift least. On the live log (39 cli groups, 2,890
+samples) the command takes 0.6 s.
 
 ## Live result at stage 3 (2026-12-11)
 
