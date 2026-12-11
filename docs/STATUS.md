@@ -208,3 +208,13 @@
   tiled and on 3,000 random logs. Known slow spot, not from this change: `session_metrics` takes
   ~67 s at a synthetic year (mostly `session_base`). Follow-ups: #26 (accounts), #27
   (`clientDataCacheSlots`).
+- 2026-12-11: status line (#34, #35). `cgw status [--line]`: collector alive (latest run's
+  heartbeat within 120 s, the coverage views' rule; exit 0 iff running), per-client `server`
+  changes in 24 h, the newest one, `unknown` causes in 7 days. `cgw-statusline`: the same line,
+  cached 30 s per database, stdlib-only fast path (18–24 ms hit, ~55 ms refresh; `cgw` itself
+  starts in ~95 ms); always one line, exit 0. claude-config's `statusline.sh` calls it, and its
+  `install.sh` now installs cgw, writes the units and enables them (`--check` reports drift).
+  Reviews found and fixed: a locked db read as "old schema", a shared temp file in the cache
+  snippet, an impossible-pid temp name that crashed before printing (also fixed in the Organon
+  crash-safe-files entry), the cache not keyed by database, a killed refresh giving two lines,
+  and an upgrade left running without a restart.
