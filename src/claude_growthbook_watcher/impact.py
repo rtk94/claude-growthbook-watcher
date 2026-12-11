@@ -169,6 +169,7 @@ class Sample:
     subagent: bool
     session_start: str
     values: Mapping[str, float | None]
+    ts: str = ""  # the request's own time; only placebo splits use it
 
 
 @dataclass(frozen=True)
