@@ -6,6 +6,11 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The journal said "the rest to server" for a flag pass in which every change was a client
+  switch. It now says "all attributed to client_switch", or gives both counts.
+
 ## [0.2.0] - 2026-12-10
 
 First tagged release. Adds per-session metrics from Claude Code's transcripts, joined to the

@@ -182,6 +182,25 @@ class TestCollector:
         assert by_key.pop("flags.brand_new") == "server"
         assert set(by_key.values()) == {"client_switch"}
 
+    def test_a_pass_of_only_switches_logs_no_remainder(self, collector, home, caplog):
+        collector.collect_all(startup=True)
+        self.flip(collector, home, DESKTOP, FETCH_A + 1)
+        with caplog.at_level("INFO", logger="claude_growthbook_watcher.watch"):
+            events = self.flip(collector, home, CLI, FETCH_A + 2)
+        n = len(events)
+        assert f"flags: {n} change(s), all attributed to client_switch" in caplog.text
+        assert "the rest" not in caplog.text and "to server" not in caplog.text
+
+    def test_a_mixed_pass_logs_both_counts(self, collector, home, caplog):
+        collector.collect_all(startup=True)
+        self.flip(collector, home, DESKTOP, FETCH_A + 1)
+        with caplog.at_level("INFO", logger="claude_growthbook_watcher.watch"):
+            events = self.flip(collector, home, CLI | flags(brand_new=True), FETCH_A + 2)
+        n = len(events)
+        assert f"flags: {n} change(s), {n - 1} attributed to client_switch, 1 to server" in (
+            caplog.text
+        )
+
     def test_every_flag_event_lists_the_clients_running(self, collector, home):
         collector.collect_all(startup=True)
         self.flip(collector, home, DESKTOP, FETCH_A + 1)
