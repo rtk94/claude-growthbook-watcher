@@ -29,12 +29,12 @@ systemctl --user status cgw                      # the installed service
 
 - **Sources** (read-only): `~/.claude.json` (flag cache `cachedGrowthBookFeatures`, its fetch time
   `cachedGrowthBookFeaturesAt` — epoch **milliseconds**, `cachedExperimentData`,
-  `unpin*LaunchEffort` keys) and the user `settings.json` (`model`, `effortLevel`,
-  `autoCompactWindow`, `switchModelsOnFlag`, the whole `modelSettings` subtree, and `env` names
-  matching `MODEL|EFFORT|THINK|BUDGET|REASON`). `~/.claude/settings.json` may be a symlink
-  (e.g. into a dotfiles repo); resolve it. `cachedFeatureFlags` duplicates
-  `cachedGrowthBookFeatures` exactly, so only the latter is tracked, plus one synthetic
-  `meta.mirror_diverged` boolean. See `docs/adr/0002-flattening-and-tracked-keys.md`.
+  `unpin*LaunchEffort` keys; source `prompts`: lengths of the `lowerAutoWindow*` lists) and the user
+  `settings.json` (`model`, `effortLevel`, `autoCompactWindow`, `switchModelsOnFlag`, the whole
+  `modelSettings` subtree, and `env` names matching `MODEL|EFFORT|THINK|BUDGET|REASON`).
+  `~/.claude/settings.json` may be a symlink (e.g. into a dotfiles repo); resolve it.
+  `cachedFeatureFlags` duplicates `cachedGrowthBookFeatures` exactly, so only the latter is tracked,
+  plus one synthetic `meta.mirror_diverged` boolean. See ADR 0002.
 - **Collector** (`cgw watch`, systemd user service): inotify on each source's parent directory
   (Claude Code replaces files by rename), debounced. On change: extract, flatten, diff against the
   last stored state, write events. Falls back to polling if inotify is unavailable.
@@ -58,13 +58,13 @@ systemctl --user status cgw                      # the installed service
   `NaN` equals itself. Arrays are compared as multisets — a reorder is not a change — but stored in
   the order seen.
 - **Attribution**: a flag change with a fetch time that moved *forward* → `server`, unless it undoes
-  a pass from the last 6 h → `client_switch` (clients share the cache but get different flags, ADR
-  0004). Flag events list the clients running (`/proc/*/exe`). `cc_version` is the installed CLI
-  (readlink `~/.local/bin/claude`), not the writer. A fetch time going backwards is a restored
-  backup. Settings changes → auditd record when available (**detection only; parsing is not
-  implemented**, see ADR 0001); else a `/model` or `/effort` entry in a session transcript within 15
-  s, either side of the write, since the write and the append race; else `unknown`. The startup pass
-  keeps a real attribution when there is one, else `startup_gap`.
+  a pass from the last 6 h → `client_switch` (clients share the cache; ADR 0004). Flag events list
+  the clients running (`/proc/*/exe`). `cc_version` is the installed CLI, not the writer. A fetch
+  time going backwards is a restored backup. Settings changes → auditd record when available
+  (**detection only**, no parsing; ADR 0001); else a `/model` or `/effort` entry in a session
+  transcript within 15 s either side, as the write and append race; else, per key, a prompt marker
+  that grew within 15 s → `prompt` (`prompts` source: `lowerAutoWindow*` list lengths, never their
+  account ids; ADR 0005); else `unknown`. At startup: a real cause, else `startup_gap`.
 - **Transcripts**: the tree is ~1.1 GB, so only files whose mtime is near the change are opened,
   starting with their last 64 KB and reading further back only until the match window is covered
   (cap 4 MB). A fixed tail lost real commands: measured against the real tree, several `/model`

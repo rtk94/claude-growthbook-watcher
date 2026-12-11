@@ -22,6 +22,7 @@ from .diff import diff_states
 
 FLAGS = "flags"
 SETTINGS = "settings"
+PROMPTS = "prompts"
 
 #: ``unpin<Model>LaunchEffort`` keys in ``~/.claude.json`` pin a model's launch-time effort.
 _UNPIN_RE = re.compile(r"^unpin.*LaunchEffort$")

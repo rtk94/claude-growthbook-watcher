@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .extract import FLAGS, SETTINGS, extract_flags, extract_settings
+from .extract import FLAGS, PROMPTS, SETTINGS, extract_flags, extract_settings
+from .prompts import extract_prompts
 
 
 class SourceUnavailable(Exception):
@@ -32,11 +33,15 @@ class Source:
 
 
 def resolve_sources(home: Path | None = None) -> list[Source]:
-    """The two sources, with ``~/.claude/settings.json``'s symlink resolved to its real path."""
+    """The three sources, with ``~/.claude/settings.json``'s symlink resolved to its real path."""
     base = Path.home() if home is None else home
     settings = base / ".claude" / "settings.json"
     return [
         Source(name=FLAGS, path=base / ".claude.json", extract=extract_flags),
+        # The same file again, for the markers of Claude Code's prompts (ADR 0005). Before
+        # settings, so an answer written in the same burst is stored when the settings change is
+        # attributed.
+        Source(name=PROMPTS, path=base / ".claude.json", extract=extract_prompts),
         # resolve() follows a symlink (e.g. into a dotfiles repo) to the real file, which is
         # where writes land and so where inotify must watch. strict=False: it may not exist yet.
         Source(name=SETTINGS, path=settings.resolve(), extract=extract_settings),

@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .attribute import (
+    DEFAULT_WINDOW,
     REVERSAL_WINDOW,
     Attribution,
     attribute_flag_change,
@@ -22,7 +23,8 @@ from .attribute import (
 )
 from .clients import ClientScan, describe_clients, running_clients
 from .diff import Change, diff_states
-from .extract import FLAGS, MalformedSource
+from .extract import FLAGS, PROMPTS, SETTINGS, MalformedSource
+from .prompts import PROMPT_PASS_DETAIL, match_prompt
 from .sources import Source, SourceUnavailable, read_json, resolve_sources
 from .store import Store
 from .transcripts import recent_command_events
@@ -131,7 +133,8 @@ class Collector:
         stored = self.store.load_state(source.name)
         changes = diff_states(stored, new_state)
         now = datetime.now(UTC)
-        fetched_ms = _fetched_ms(doc)
+        # Only the flag cache's fetch time means anything; the prompts source reads the same file.
+        fetched_ms = _fetched_ms(doc) if source.name == FLAGS else None
 
         if not self._seen(source):
             # First time we have seen this source: record the baseline, do not invent events for
@@ -161,6 +164,8 @@ class Collector:
         detail, overrides = attribution.detail, {}
         if source.name == FLAGS:
             detail, overrides = self._flag_details(attribution, changes, now, startup=startup)
+        elif source.name == SETTINGS:
+            overrides = self._prompt_overrides(attribution, changes, now, startup=startup)
         self.store.commit(
             source.name,
             new_state,
@@ -175,14 +180,16 @@ class Collector:
         )
         self._fetched_ms[source.name] = fetched_ms
         rest = len(changes) - len(overrides)
+        kinds = "/".join(sorted({kind for kind, _ in overrides.values()}))
         if overrides and not rest:
-            log.info("%s: %d change(s), all attributed to client_switch", source.name, len(changes))
+            log.info("%s: %d change(s), all attributed to %s", source.name, len(changes), kinds)
         elif overrides:
             log.info(
-                "%s: %d change(s), %d attributed to client_switch, %d to %s",
+                "%s: %d change(s), %d attributed to %s, %d to %s",
                 source.name,
                 len(changes),
                 len(overrides),
+                kinds,
                 rest,
                 attribution.kind,
             )
@@ -211,6 +218,25 @@ class Collector:
         note = f" ({STARTUP_NOTE})" if startup else ""
         switch = ("client_switch", f"{reversal.detail}{note}; {clients}")
         return detail, dict.fromkeys(reversal.keys, switch)
+
+    def _prompt_overrides(
+        self, attribution: Attribution, changes: list[Change], now: datetime, *, startup: bool
+    ) -> dict[str, tuple[str, str | None]]:
+        """``prompt`` for the settings changes that answering a Claude Code prompt explains
+        (ADR 0005). Only when nothing better was found: a matched command stands. Never in the
+        startup pass: everything it finds gets the same timestamp, so a 15 s window would match
+        an answer and an edit made days apart."""
+        if startup or attribution.kind != "unknown":
+            return {}
+        recent = self.store.query_events(source=PROMPTS, since=(now - DEFAULT_WINDOW).isoformat())
+        if not recent:
+            return {}
+        overrides: dict[str, tuple[str, str | None]] = {}
+        for change in changes:
+            found = match_prompt(change.key, now, recent)
+            if found is not None:
+                overrides[change.key] = (found.kind, found.detail)
+        return overrides
 
     def _seen(self, source: Source) -> bool:
         return self.store.get_marker(f"seen.{source.name}") is not None
@@ -252,6 +278,8 @@ class Collector:
     ) -> Attribution:
         if source.name == FLAGS:
             result = attribute_flag_change(self._last_fetched(source), fetched_ms)
+        elif source.name == PROMPTS:
+            result = Attribution(kind="prompt", detail=PROMPT_PASS_DETAIL)
         else:
             result = attribute_settings_change(
                 now,

@@ -8,6 +8,10 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Settings changed by accepting one of Claude Code's own prompts are attributed `prompt`
+  instead of `unknown` ([#21]). The first known prompt is the offer to change the auto-compact
+  window. A new `prompts` source tracks the length of the lists in `~/.claude.json` where Claude
+  Code records who was asked and who answered; the account ids in them are never stored.
 - `cgw --version` prints the installed version (long form only: `-v` is `--verbose`).
 
 ### Fixed
@@ -73,3 +77,4 @@ First public version.
 [Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.2.0...HEAD
 [0.2.0]: https://github.com/rtk94/claude-growthbook-watcher/releases/tag/v0.2.0
 [#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
+[#21]: https://github.com/rtk94/claude-growthbook-watcher/issues/21

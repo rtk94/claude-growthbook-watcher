@@ -85,7 +85,9 @@ def build_parser() -> argparse.ArgumentParser:
     report = subcommands.add_parser("report", help="show the change timeline")
     _add_common(report, suppress=True)
     report.add_argument("--key", metavar="GLOB", help="only keys matching this glob")
-    report.add_argument("--source", choices=("flags", "settings"), help="only this source")
+    report.add_argument(
+        "--source", choices=("flags", "settings", "prompts"), help="only this source"
+    )
     report.add_argument(
         "--since", metavar="WHEN", help="only changes since 30m, 24h, 7d, 2026-12-09, ..."
     )

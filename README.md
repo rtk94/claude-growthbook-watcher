@@ -62,6 +62,7 @@ change?" has an answer with a timestamp and a likely cause.
   | `server` | The flag cache was refetched with new flags |
   | `client_switch` | The flag cache was refetched, but by a different Claude Code client: the change undoes a fetch from the last 6 hours. The CLI and Claude Desktop share the cache and get different flags ([ADR 0004](docs/adr/0004-client-switch-attribution.md)) |
   | `command` | A `/model` or `/effort` command in a session transcript within 15 s of the write |
+  | `prompt` | You accepted one of Claude Code's own prompts, such as the offer to change the auto-compact window. Claude Code keeps a list of the accounts that answered; `cgw` stores only its length ([ADR 0005](docs/adr/0005-prompt-attribution.md)) |
   | `startup_gap` | The change happened while `cgw` wasn't running |
   | `unknown` | None of the above |
 
