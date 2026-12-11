@@ -1,6 +1,7 @@
 """The command line."""
 
 import json
+from importlib.metadata import version
 
 import pytest
 
@@ -96,6 +97,13 @@ def test_no_subcommand_is_an_error_with_usage(capsys):
         main([])
     assert exit_info.value.code == 2
     assert "usage" in capsys.readouterr().err.lower()
+
+
+def test_version_prints_the_installed_version_without_a_subcommand(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        main(["--version"])
+    assert exit_info.value.code == 0
+    assert capsys.readouterr().out.strip() == f"cgw {version('claude-growthbook-watcher')}"
 
 
 def test_an_unreadable_source_is_not_a_crash(tmp_path, monkeypatch, capsys):

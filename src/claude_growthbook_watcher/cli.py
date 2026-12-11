@@ -5,6 +5,7 @@ import logging
 import shutil
 import sqlite3
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 from .backup import DEFAULT_KEEP, BackupError, backup_sqlite, scrub_identifying_text
@@ -63,6 +64,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="cgw",
         description="Watch Claude Code's feature flags and model/effort settings.",
+    )
+    # Long form only: -v is --verbose.
+    parser.add_argument(
+        "--version", action="version", version=f"cgw {version('claude-growthbook-watcher')}"
     )
     _add_common(parser, suppress=False)
     subcommands = parser.add_subparsers(dest="command", required=True)

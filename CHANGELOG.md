@@ -6,6 +6,10 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cgw --version` prints the installed version (long form only: `-v` is `--verbose`).
+
 ### Fixed
 
 - The journal said "the rest to server" for a flag pass in which every change was a client
