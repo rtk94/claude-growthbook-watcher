@@ -94,8 +94,14 @@ So the **group** is judged, on the largest standardised shift in it.
 
 - Each cell has `z = |delta| / sd`, where `sd` is the standard deviation of the bootstrap
   differences. It puts metrics with different units, and real and placebo comparisons, on one scale.
-- **Placebo points** are passes of the same profile with `changes = 0` (`flag_writers`; ADR 0006's
-  validation found 9 of 51). Each is compared with the same function as the real change.
+- **Placebos** are splits of one state at a no-change pass. A request belongs to the *state* of
+  its client's flag set, named by `client_state_ts`; a pass that changed nothing for its own
+  profile does not start a new state, so it cannot separate a "before" from an "after" by state
+  (found while building stage 3). A placebo takes one state of the same profile (kind and
+  version), cuts it at the no-change pass that leaves the two halves closest in size, and
+  compares the halves with the same function as the real change. A state yields at most one
+  placebo, so no two placebos share a request, and the real change's own two states are never
+  used, so no placebo shares one with it. A split with an empty half is dropped.
 - A placebo counts only if it has every cell the real group has (same stratum and metric), and
   none of those cells has more sessions on either side than the real cell. Its statistic is the
   largest `z` over exactly those cells, so both sides take a maximum over the same number of
@@ -146,19 +152,38 @@ Verdicts per group: `shifted`, `no_evidence`, `insufficient`, `suspect`, `unchec
 ### 6. Command
 
 ```
-cgw impact [--key GLOB] [--since 7d] [--kind cli] [--min-n 30] [--include-suspect] [-v]
+cgw impact [--key GLOB] [--since 7d] [--kind cli|desktop] [--min-n 30] [--include-suspect]
+           [--new-sessions-only] [-v]
 ```
 
-Read-only database, like `cgw report`. Default view: one line per group (time, profile, key
-count, verdict, strata used/insufficient). `-v` adds the key list, the per-stratum table and the
-placebo spread. The pure logic (grouping, suspect rule, stratified comparison, bootstrap,
-verdict) goes in `impact.py` and takes plain rows; `impact_report.py` does the SQL and printing.
+Read-only database, like `cgw report`. Default view: one line per group (local time, profile, key
+count, verdict, requests and sessions on each side, strata used and too thin, placebos counted
+out of offered), grouped by day, with a one-line summary of the verdicts. `-v` adds the changed
+keys (the first 10, values cut at 40 characters), every stratum with its counts, every cell with its interval, `z` and status, and the
+placebo detail. `--key` and `--since` choose which groups are shown; the suspect rule still looks
+at all groups of the kind. `--new-sessions-only` drops after-requests from sessions that started
+before the change, on the real comparison and on every placebo, and the counts shown are those
+after the drop.
+
+The pure logic (grouping, suspect rule, stratified comparison, bootstrap, verdict) is in
+`impact.py` and takes plain rows. `impact_data.py` holds all the SQL (groups, samples,
+placebo splits); `impact_report.py` walks the groups and formats the result. A placebo comparison
+is computed once and reused for every group, at 200 resamples against 1,000 for the real one.
 
 ### 7. Performance gate
 
 `session_metrics` takes about 67 s on a synthetic year (#31). `cgw impact` reads
 `requests_flagged`, not `session_metrics`, so it does not wait on #31. Its own cost is checked
 against the same synthetic year before release; the target is under 10 s for `--since 30d`.
+On the live log (39 cli groups, 2,890 samples) it takes 0.6 s; the synthetic year is not yet run.
+
+## Live result at stage 3 (2026-12-11)
+
+`cgw impact` on the live database: 39 cli groups, 36 `insufficient`, 3 `suspect` (the 10:17
+UTC, 19:45 UTC and 17:52 UTC groups of 2026-12-10 and 2026-12-11). No group has a stratum with
+3 sessions on each side; the most any group has is 2. Each profile has 2 placebo splits at most,
+against the 9 that `shifted` needs. So the command cannot yet say anything about any flag. It
+reports why (the counts), which is its job until the log has weeks of traffic.
 
 ## Alternatives considered
 
@@ -189,6 +214,10 @@ against the same synthetic year before release; the target is under 10 s for `--
 
 ## Open questions
 
+- Whether a split of one state is exchangeable with a change between two states. A real change
+  may coincide with a new process launch, which brings new sessions, while a split in the middle
+  of a state has no such step (unverified how often it happens). `scripts/impact_null_sim.py` assumes exchangeability
+  and cannot test it. Unchecked on live data, since no group has enough sessions yet.
 - Fact 4: does a running Claude Code process re-read flags from the cache? Needs one controlled
   observation (a live session across a known flag change), or reading the client's behaviour; I
   do not know the answer.

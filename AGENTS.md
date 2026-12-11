@@ -10,18 +10,17 @@ logged within seconds, with an attribution, and nothing is missed while the serv
 
 ```bash
 uv sync                                          # setup
-uv run cgw watch                                 # run the collector in the foreground
-uv run cgw watch --once                          # one pass, print what changed, exit
+uv run cgw watch [--once]                        # collector in the foreground; --once: one pass
 uv run cgw report [-v --key 'flags.*' --since 24h]  # change timeline, filtered, attribution detail
 uv run cgw status [--line]; uv run cgw-statusline  # alive? + 24h stats; cached line for a status bar
 uv run cgw ingest [--full]                       # transcripts -> requests/tool_calls/marks (incremental)
 uv run cgw sessions [-v] [--since 24h] [--project G] [--model G]  # per-session metrics + flag state
+uv run cgw impact [-v --key G --since 7d --min-n 30]  # observational before/after per flag change
 uv run cgw backup DIR [--keep 7] [--scrub]       # online-backup the db to DIR/cgw-<stamp>.db.gz
 uv run cgw install-unit                          # write the systemd user units (does not enable)
 uv tool install --force --python 3.13 git+file://$PWD@main   # what the service runs; redo after merges
-uv run pytest -q                                 # test
+uv run pytest -q; uv run ruff check . && uv run ruff format --check .   # test; lint
 python3 scripts/leak_scan.py -- HEAD --not origin/main   # what a push would leak
-uv run ruff check . && uv run ruff format --check .   # lint
 systemctl --user status cgw                      # the installed service
 ```
 
@@ -147,4 +146,4 @@ systemctl --user status cgw                      # the installed service
 
 - Current state and next step: `docs/HANDOFF.md`
 - History and phase log: `docs/STATUS.md`
-- Decisions: `docs/adr/`
+- Decisions: `docs/adr/` (`cgw impact`: 0007, modules `impact*.py`; `shifted` needs 9 placebos)

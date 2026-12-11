@@ -12,6 +12,9 @@ from pathlib import Path
 
 from .backup import DEFAULT_KEEP, BackupError, backup_sqlite, scrub_identifying_text
 from .diff import MISSING
+from .impact import MIN_N
+from .impact_report import analyse as analyse_impact
+from .impact_report import render as render_impact
 from .ingest import IngestAlreadyRunning, ProjectsDirNotFound, run_ingest
 from .report import parse_since, query_writers, render
 from .sessions_report import query_sessions
@@ -118,6 +121,33 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit", type=_counting_number, metavar="N", help="at most N sessions, the newest"
     )
 
+    impact = subcommands.add_parser(
+        "impact", help="compare requests before and after each server flag change"
+    )
+    _add_common(impact, suppress=True)
+    impact.add_argument("--key", metavar="GLOB", help="only changes that touched a matching key")
+    impact.add_argument(
+        "--since", metavar="WHEN", help="only changes since 30m, 24h, 7d, 2026-12-09, ..."
+    )
+    impact.add_argument("--kind", choices=("cli", "desktop"), default="cli", help="client kind")
+    impact.add_argument(
+        "--min-n",
+        type=_keep_count,
+        default=MIN_N,
+        metavar="N",
+        help=f"requests needed per side of a stratum (default {MIN_N})",
+    )
+    impact.add_argument(
+        "--include-suspect",
+        action="store_true",
+        help="also compare groups that look like account switches",
+    )
+    impact.add_argument(
+        "--new-sessions-only",
+        action="store_true",
+        help="after the change, count only sessions that started after it",
+    )
+
     status = subcommands.add_parser(
         "status", help="is the collector running, and what has it caught lately"
     )
@@ -168,6 +198,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report(db_path, args)
     if args.command == "sessions":
         return _sessions(db_path, args)
+    if args.command == "impact":
+        return _impact(db_path, args)
     if args.command == "status":
         return _status(db_path, line=args.line)
     with Store(db_path) as store:
@@ -260,6 +292,47 @@ def _sessions(db_path: Path, args: argparse.Namespace) -> int:
         print("no sessions match" if args.since or args.project or args.model else "no sessions")
         return 0
     for line in lines:
+        print(line)
+    return 0
+
+
+def _impact(db_path: Path, args: argparse.Namespace) -> int:
+    try:
+        since = parse_since(args.since) if args.since else None
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if not db_path.exists():
+        print(f"no database at {db_path}; run `cgw watch` and `cgw ingest` first", file=sys.stderr)
+        return 1
+    try:
+        store = Store(db_path, read_only=True)
+    except (sqlite3.DatabaseError, RuntimeError, OSError) as exc:
+        print(f"cannot read {db_path}: {exc}", file=sys.stderr)
+        return 1
+    with store:
+        try:
+            version = store.schema_version()
+            if version < SCHEMA_VERSION:
+                print(
+                    f"{db_path} is schema version {version}, this cgw needs {SCHEMA_VERSION};"
+                    " run `cgw ingest` or restart the cgw service to upgrade it",
+                    file=sys.stderr,
+                )
+                return 1
+            results = analyse_impact(
+                store,
+                kind=args.kind,
+                key_glob=args.key,
+                since=since,
+                min_n=args.min_n,
+                include_suspect=args.include_suspect,
+                new_sessions_only=args.new_sessions_only,
+            )
+        except sqlite3.DatabaseError as exc:
+            print(f"cannot read the flag and request data in {db_path}: {exc}", file=sys.stderr)
+            return 1
+    for line in render_impact(results, verbose=args.verbose):
         print(line)
     return 0
 
