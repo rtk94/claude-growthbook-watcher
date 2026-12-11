@@ -159,7 +159,7 @@ cgw impact [--key GLOB] [--since 7d] [--kind cli|desktop] [--min-n 30] [--includ
 Read-only database, like `cgw report`. Default view: one line per group (local time, profile, key
 count, verdict, requests and sessions on each side, strata used and too thin, placebos counted
 out of offered), grouped by day, with a one-line summary of the verdicts. `-v` adds the changed
-keys, every stratum with its counts, every cell with its interval, `z` and status, and the
+keys (the first 10, values cut at 40 characters), every stratum with its counts, every cell with its interval, `z` and status, and the
 placebo detail. `--key` and `--since` choose which groups are shown; the suspect rule still looks
 at all groups of the kind. `--new-sessions-only` drops after-requests from sessions that started
 before the change, on the real comparison and on every placebo, and the counts shown are those

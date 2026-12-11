@@ -61,7 +61,9 @@ SELECT r.session_id, r.agent_id, r.ts, r.model, r.effort, r.stop_reason, r.cc_ve
 FROM requests_flagged r
 LEFT JOIN (SELECT message_id, COUNT(*) AS n FROM tool_calls GROUP BY message_id) tc
        ON tc.message_id = r.message_id
-LEFT JOIN (SELECT session_id, MIN(ts) AS started FROM requests GROUP BY session_id) ss
+LEFT JOIN (SELECT session_id, MIN(ts) AS started FROM (
+               SELECT session_id, ts FROM requests UNION ALL SELECT session_id, ts FROM marks)
+           GROUP BY session_id) ss
        ON ss.session_id = r.session_id
 WHERE r.client_kind = ? AND r.cc_version IS NOT NULL AND r.client_state_ts IS NOT NULL
   AND r.client_coverage IN ('observed', 'gap_quiet')

@@ -8,6 +8,7 @@ clear shift can be is `unchecked`. That is the live situation too.
 import pytest
 from test_impact_data import build, iso, req
 
+from claude_growthbook_watcher import cli
 from claude_growthbook_watcher.cli import main
 from claude_growthbook_watcher.impact_report import analyse, render
 from claude_growthbook_watcher.store import Store
@@ -192,3 +193,124 @@ def test_the_command_says_when_filters_match_nothing(env, capsys):
     build(env, population(0))
     rc, out, err = cgw(capsys, "--key", "flags.nothing*")
     assert rc == 0 and "no server changes" in out.lower()
+
+
+# --- scope and edges ---------------------------------------------------------------------------
+
+
+def test_since_keeps_the_reversal_partner_that_lies_before_it(db):
+    # The change at minute 330 undoes the one at 150 (3 shared keys). --since hides the first
+    # group, but the second must still be marked from the pair.
+    build(db, population(0), big=2, tail="undo")
+    both = run(db)
+    assert [r.suspect for r in both] == [("reversal",), ("reversal",)]
+    (late,) = run(db, since=iso(200))
+    assert late.suspect == ("reversal",)
+
+
+def test_a_group_exactly_at_since_is_shown(db):
+    build(db, population(0))
+    assert len(run(db, since=iso(150))) == 1
+    assert run(db, since=iso(150.001)) == []
+
+
+def test_a_session_that_starts_exactly_at_the_change_is_new(db):
+    rows = population(100) + [req("late", 150, session="n1")]
+    build(db, rows)
+    (result,) = run(db, new_sessions_only=True)
+    assert result.after.n == 1  # only n1: every other session started before minute 150
+
+
+# --- placebos in analyse -----------------------------------------------------------------------
+
+
+def three_states(placebo_sessions="old"):
+    """Three cli states: S0 [30, 150), S1 [150, 330), S2 [330, ...), with no-change passes at 90
+    (in S0), and 390 and 450 (in S2).
+
+    S0 jumps from 100 to 300 at minute 90, so a split there looks like a big shift; S1 and S2
+    are flat. S2 is always served by sessions m1 to m4, which start after the change at 330, so
+    that the second change stays comparable under --new-sessions-only. In S0, `placebo_sessions`
+    chooses who serves the half after minute 90: the old sessions, or n1 to n4, which start
+    there.
+    """
+    rows = []
+
+    def add(tag, minutes, level, sessions):
+        for j, minute in enumerate(minutes):
+            sid = sessions[j % 4]
+            tokens = level(minute) + 5 * (j % 4) + (j % 3 - 1)
+            rows.append(req(f"{tag}{j}", minute, session=sid, output_tokens=tokens))
+
+    old = ["s1", "s2", "s3", "s4"]
+    late = ["n1", "n2", "n3", "n4"] if placebo_sessions == "late" else old
+    s0 = [35 + 2.75 * j for j in range(40)]
+    add("a", [m for m in s0 if m < 90], lambda m: 100, old)
+    add("b", [m for m in s0 if m >= 90], lambda m: 300, late)
+    add("c", [155 + 4 * j for j in range(40)], lambda m: 100, old)
+    add("d", [335 + 2.8 * j for j in range(40)], lambda m: 100, ["m1", "m2", "m3", "m4"])
+    return rows
+
+
+def two_changes(db, placebo_sessions="old"):
+    build(db, three_states(placebo_sessions), tail="second")
+
+
+def test_each_change_is_judged_against_placebos_from_other_states(db):
+    two_changes(db)
+    first, second = run(db, min_n=8)
+    assert (first.placebos_offered, second.placebos_offered) == (1, 1)
+    # The first change is judged against state 2 (flat), the second against state 0 (a jump).
+    assert first.assessment.placebo_max < 2
+    assert second.assessment.placebo_max > 5
+
+
+def test_a_placebo_is_computed_with_the_same_min_n_as_the_real_comparison(db):
+    two_changes(db)
+    (_, strict), (_, relaxed) = (
+        [r.assessment.placebo_groups for r in run(db, min_n=n)] for n in (30, 8)
+    )
+    assert (strict, relaxed) == (0, 1)  # the halves of a state have about 20 requests each
+
+
+def test_new_sessions_only_drops_old_sessions_from_the_placebo_after_half_too(db):
+    two_changes(db, "old")
+    kept = run(db, min_n=8)[1]
+    only_new = run(db, min_n=8, new_sessions_only=True)[1]
+    assert kept.assessment.placebo_groups == 1
+    assert only_new.before.n > 0 and only_new.after.n > 0  # the real comparison still stands
+    assert only_new.assessment.placebo_groups == 0
+
+
+def test_a_placebo_session_counts_as_new_if_it_started_after_the_split_not_the_change(db):
+    two_changes(db, "late")  # after minute 90 in state 0, sessions n1 to n4 start
+    only_new = run(db, min_n=8, new_sessions_only=True)[1]
+    assert only_new.assessment.placebo_groups == 1
+
+
+# --- the command's options ---------------------------------------------------------------------
+
+
+def test_the_command_takes_the_client_kind(env, capsys):
+    build(env, population(0))
+    assert "no server changes" in cgw(capsys, "--kind", "desktop")[1].lower()
+
+
+def test_the_command_can_include_suspect_groups(env, capsys):
+    build(env, population(100), big=20)
+    assert "suspect (size)" in cgw(capsys)[1]
+    out = cgw(capsys, "--include-suspect")[1]
+    assert "suspect (" not in out and "unchecked" in out
+
+
+def test_the_command_can_restrict_to_new_sessions(env, capsys):
+    build(env, population(100))
+    assert "after 40 req / 4 sess" in cgw(capsys)[1]
+    assert "after 0 req / 0 sess" in cgw(capsys, "--new-sessions-only")[1]
+
+
+def test_the_command_refuses_an_older_schema_than_it_reads(env, capsys, monkeypatch):
+    build(env, population(0))
+    monkeypatch.setattr(cli, "SCHEMA_VERSION", 99)
+    rc, out, err = cgw(capsys)
+    assert rc == 1 and "schema version" in err

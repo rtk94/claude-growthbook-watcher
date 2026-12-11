@@ -25,37 +25,55 @@ from claude_growthbook_watcher.store import Store
 V = "2.1.341"
 
 
-def build(db, requests=(), tool_calls=(), big=0):
+def build(db, requests=(), tool_calls=(), big=0, tail=None):
     """A cli profile with two states: knob 0 from minute 30, knob 1 from minute 150.
 
     Passes (minute: writer): 0 desktop baseline, 30 cli, 60 desktop, 90 cli (no change), 120
     desktop, 150 cli (knob 0 -> 1: the one server change), 180 desktop, 210 cli and 270 cli
     (no change). The cli state periods are therefore [30, 150) and [150, ...). Four cli sessions
     (s1 to s4) exist; `big` extra keys change together with the knob at minute 150.
+
+    `tail` adds later cli passes: "undo" sets the knob and the big keys back at minute 330 (a
+    second change that reverses the first); "second" adds a key at 330 (a third state) and two
+    no-change passes in it, at 390 and 450.
     """
     with Store(db) as store:
         for sid in ("s1", "s2", "s3", "s4"):
             seed_session(store, sid, "cli", [(f"seed-{sid}", -5, V)])
+        for sid in ("n1", "n2", "n3", "n4", "m1", "m2", "m3", "m4"):  # sessions that start later
+            seed_session(store, sid, "cli")
         log = Log(store)
         log.baseline(sig_state("desktop", knob=0), 0)
-        for minute, kind, knob in [
-            (30, "cli", 0),
-            (60, "desktop", 0),
-            (90, "cli", 0),
-            (120, "desktop", 0),
-            (150, "cli", 1),
-            (180, "desktop", 0),
-            (210, "cli", 1),
-            (240, "desktop", 0),
-            (270, "cli", 1),
-        ]:
-            extras = {f"big{i:02d}": knob for i in range(big)}
-            log.pass_(sig_state(kind, knob=knob, **extras), minute)
+        passes = [
+            (30, "cli", {"knob": 0}),
+            (60, "desktop", {"knob": 0}),
+            (90, "cli", {"knob": 0}),
+            (120, "desktop", {"knob": 0}),
+            (150, "cli", {"knob": 1}),
+            (180, "desktop", {"knob": 0}),
+            (210, "cli", {"knob": 1}),
+            (240, "desktop", {"knob": 0}),
+            (270, "cli", {"knob": 1}),
+        ]
+        if tail == "undo":
+            passes += [(300, "desktop", {"knob": 0}), (330, "cli", {"knob": 0})]
+        if tail == "second":
+            passes += [
+                (300, "desktop", {"knob": 0}),
+                (330, "cli", {"knob": 1, "knob2": 1}),
+                (360, "desktop", {"knob": 0}),
+                (390, "cli", {"knob": 1, "knob2": 1}),
+                (420, "desktop", {"knob": 0}),
+                (450, "cli", {"knob": 1, "knob2": 1}),
+            ]
+        for minute, kind, knobs in passes:
+            extras = {f"big{i:02d}": knobs["knob"] for i in range(big)}
+            log.pass_(sig_state(kind, **knobs, **extras), minute)
         store.write_facts(Facts(requests=list(requests), tool_calls=list(tool_calls)))
         store._conn.execute(
             "INSERT INTO collector_runs (started_at, alive_at, startup_flag_events, reconstructed)"
             " VALUES (?, ?, 0, 0)",
-            (iso(-60), iso(400)),
+            (iso(-60), iso(600)),
         )
         store._conn.commit()
         store.rebuild_writers()
@@ -303,3 +321,23 @@ def test_one_placebo_per_state_so_that_placebos_never_share_requests():
     assert [p.state for p in found] == [S1, S2]  # two passes in each state, one placebo each
     used = [id(x) for p in found for x in p.before + p.after]
     assert len(used) == len(set(used)) == len(first) + len(second)
+
+
+def test_a_session_starts_at_its_first_request_or_mark_whichever_is_earlier(tmp_path):
+    db = tmp_path / "cgw.db"
+    build(db, at_minutes(40, session="s2"))
+    with Store(db) as store:
+        seed_session(store, "s2", "cli", marks=[("mk", -30)])  # a prompt before the first request
+    with Store(db, read_only=True) as store:
+        loaded = load_samples(store, "cli")
+    (only,) = [x for xs in loaded.by_state.values() for x in xs if x.session_id == "s2"]
+    assert only.session_start == iso(-30)
+
+
+def test_a_request_exactly_at_the_split_belongs_to_the_after_half():
+    state = [sample(m) for m in (160, 210, 280)]
+    (placebo,) = split_placebos(
+        {(V, S1): state}, {(V, S1): [iso(210)]}, exclude_states=set(), version=V
+    )
+    assert [x.ts for x in placebo.before] == [iso(160)]
+    assert [x.ts for x in placebo.after] == [iso(210), iso(280)]
