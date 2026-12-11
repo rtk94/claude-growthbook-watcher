@@ -2,9 +2,14 @@
 
 All notable changes are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project aims to follow
-[Semantic Versioning](https://semver.org/) once it has tagged releases.
+[Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
+
+## [0.2.0] - 2026-12-10
+
+First tagged release. Adds per-session metrics from Claude Code's transcripts, joined to the
+flag log.
 
 ### Fixed
 
@@ -12,6 +17,7 @@ All notable changes are recorded here. The format follows
   shares `~/.claude.json` and the server gives each different flags, so the CLI and Claude
   Desktop flipped the cache back and forth hourly. Changes that undo a recent pass are now
   `client_switch`, and every flag event lists the Claude Code clients running ([#15]).
+- `cgw sessions` printed "1 passes during" and "(+2 switch)".
 
 ### Added
 
@@ -38,8 +44,9 @@ All notable changes are recorded here. The format follows
   can fill a NULL, not clear a value). An identical re-read writes 0 rows, and `rows_written`
   counts net changes only.
 - Database schema version 4. Older databases upgrade automatically on first open by this version.
-  The next ingest re-reads every transcript once to pick up request settings. An older `cgw` refuses a newer database, so upgrade an installed service before running the new
-  version against its database.
+  The next ingest re-reads every transcript once to pick up request settings. An older `cgw`
+  refuses a newer database, so upgrade an installed service before running the new version
+  against its database.
 
 ## [0.1.0] - 2026-12-10
 
@@ -54,4 +61,6 @@ First public version.
 - `cgw report`: change timeline grouped by local day, filterable by key, source, time and count.
 - `cgw install-unit`: writes a systemd user unit that mounts Claude Code's files read-only.
 
+[Unreleased]: https://github.com/rtk94/claude-growthbook-watcher/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rtk94/claude-growthbook-watcher/releases/tag/v0.2.0
 [#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
