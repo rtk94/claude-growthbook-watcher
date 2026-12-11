@@ -1,13 +1,14 @@
 # Handoff: 2026-12-11
 
 ## Where things stand
-`cgw impact` is on `main` (ADR 0007 accepted; stages 1 to 3 merged as #37 to #40). For each
+`cgw impact` is released as v0.4.0 (tagged and published 2026-12-11; ADR 0007 accepted; PRs #37 to
+#41). The installed tool and the `cgw` service run 0.4.0. For each
 `server` flag change of a client kind it compares CLI requests before and after, per
 (model, effort, main/subagent) stratum, with a session bootstrap, and judges the whole group
 against placebos. On the live log it reads 39 cli groups: 36 `insufficient`, 3 `suspect`. It cannot
 judge anything yet: no stratum has 3 sessions on each side (most any group has is 2), and each
 version offers at most 2 placebo splits against the 9 that `shifted` needs. That is a data
-shortage, not a bug; the output shows the counts. The live service is unchanged (schema v5).
+shortage, not a bug; the output shows the counts. The schema is still v5.
 
 ## Verified vs built
 - Verified:
@@ -24,17 +25,13 @@ shortage, not a bug; the output shows the counts. The live service is unchanged 
   - Any `unchecked`, `no_evidence` or `shifted` verdict on real data: none has ever been produced.
   - ADR fact 4: whether a running session re-reads flags from the cache.
   - Whether a split inside one state is exchangeable with a change between two states.
-- The installed tool (`~/.local/bin/cgw`, 0.3.0) predates `cgw impact`; reinstall (below).
 
 ## Next step
-After the release PR (v0.4.0: changelog, README, version bump) is merged: tag and publish it
-(`gh release create v0.4.0 --title v0.4.0 --notes-file` the 0.4.0 section of `CHANGELOG.md`), as
-for v0.3.0. Then #31: `session_metrics` is ~67 s on a synthetic year, mostly `session_base`. Fix it before Phase 3
-runs over months (`cgw impact` itself does not use it). Reproduce on the synthetic year first.
+#31: `session_metrics` is ~67 s on a synthetic year, mostly `session_base`. Fix it before Phase 3
+runs over months (`cgw impact` itself does not use it). Reproduce first with
+`scripts/synthetic_year.py build DB` under `~/.cache`, then `cgw sessions` against it.
 
 ## Then
-- Reinstall and restart: `uv tool install --force --python 3.13
-  "git+https://github.com/rtk94/claude-growthbook-watcher@main"`, then `systemctl --user restart cgw`.
 - Re-run `cgw impact -v` once the log has weeks of traffic; look for groups with 3 or more
   sessions per side, then for 9 placebos. Try `--new-sessions-only` beside the default.
 - Fact 4: one controlled observation (a live session across a known flag change).
@@ -56,3 +53,6 @@ runs over months (`cgw impact` itself does not use it). Reproduce on the synthet
   trusting a "survived".
 - `AGENTS.md` is at 149 of its 150 lines; new content needs a cut elsewhere.
 - Rich merges the PRs; sync `main` with `git pull --ff-only` afterwards.
+- `gh release create --target` needs the full commit SHA, not a short one.
+- Piping `cgw report`, `sessions` or `impact` into `head` prints a `BrokenPipeError` traceback.
+  Existing behaviour, not fixed; worth a small issue.
