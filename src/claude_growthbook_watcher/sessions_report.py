@@ -16,6 +16,13 @@ from .store import Store
 ACTIVE_WITHIN = timedelta(minutes=10)
 
 _WORDS = {"before_log": "before log", "gap_changed": "gap?", "down": "down"}
+#: Why a session has no client flag state (ADR 0006): the cache-level words plus four of its own.
+_CLIENT_WORDS = _WORDS | {
+    "unmapped": "client?",
+    "pending": "pending ingest",
+    "no_state": "no client state",
+    "ambiguous": "writer?",
+}
 _TOP_TOOLS = 5
 
 
@@ -98,6 +105,7 @@ def _block(
         second += f"  {_count(refusals, 'refusal')}"
     lines = [first, f"         {second}", f"         {_flags(s)}"]
     if verbose:
+        lines.append(f"         {_cache_flags(s)}")
         lines += _verbose(store, s)
     return lines
 
@@ -162,16 +170,38 @@ def _configs(store: Store, session_id: str) -> list[str]:
 
 
 def _flags(s: Row) -> str:
+    """The session's own client's flag state (ADR 0006), or why there is none."""
+    start, settled = s["client_wm_start"], s["client_wm_settled"]
+    changes = s["client_changes_during"]
+    parts = []
+    if start is None:
+        word = _CLIENT_WORDS.get(s["client_coverage_start"], "unknown")
+        head = f"flags {word}"
+        if settled is not None:
+            parts.append(f"settled #{settled}")
+    else:
+        head = f"flags {s['client_kind']} #{start}"
+        if settled is not None:
+            parts.append(f"settled #{settled}")
+        else:
+            parts.append(f"settled {_CLIENT_WORDS.get(s['client_coverage_settled'], '?')}")
+    if parts and changes is not None:
+        parts.append(f"{_count(changes, 'change')} during")
+    return f"{head} ({', '.join(parts)})" if parts else head
+
+
+def _cache_flags(s: Row) -> str:
+    """The cache-level state, whichever client wrote it (what ``flags`` meant before ADR 0006)."""
     start, settled = s["flags_wm_start"], s["flags_wm_settled"]
     passes = s["flag_passes_during"]
     during = f"{passes} pass during" if passes == 1 else f"{passes} passes during"
     if start is None:
         word = _WORDS.get(s["coverage_start"], "unknown")
         if settled is None:
-            return f"flags {word}"
-        return f"flags {word} (settled #{settled}, {during})"
+            return f"cache flags {word}"
+        return f"cache flags {word} (settled #{settled}, {during})"
     settled_text = f"#{settled}" if settled is not None else _WORDS.get(s["coverage_settled"], "?")
-    return f"flags #{start} (settled {settled_text}, {during})"
+    return f"cache flags #{start} (settled {settled_text}, {during})"
 
 
 def _model(s: Row) -> str:

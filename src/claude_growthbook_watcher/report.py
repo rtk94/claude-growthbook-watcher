@@ -5,11 +5,12 @@ while I was working", and that is a local-clock question.
 """
 
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from sqlite3 import OperationalError, Row
 
 from .diff import MISSING
-from .store import Event
+from .store import Event, Store
 
 _RELATIVE_RE = re.compile(r"^(\d+)([smhd])$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -40,13 +41,23 @@ def parse_since(text: str, *, now: datetime | None = None) -> str:
     return parsed.astimezone(UTC).isoformat()
 
 
-def render(events: Sequence[Event], *, verbose: bool = False) -> list[str]:
-    """A timeline, oldest first, grouped by local day."""
+def render(
+    events: Sequence[Event],
+    *,
+    verbose: bool = False,
+    writers: Mapping[str, Row] | None = None,
+) -> list[str]:
+    """A timeline, oldest first, grouped by local day.
+
+    ``writers`` maps a flag pass's timestamp to its ``flag_writers`` row; under ``verbose`` the
+    first event of each pass says who wrote it (ADR 0006). The stored labels are not touched.
+    """
     if not events:
         return ["no changes recorded"]
     ordered = sorted(events, key=lambda event: (event.ts, event.id))
     lines: list[str] = []
     day = None
+    annotated: set[str] = set()
     for event in ordered:
         stamp = _local(event.ts)
         # A row whose timestamp cannot be parsed still gets reported: one bad value must not
@@ -65,9 +76,37 @@ def render(events: Sequence[Event], *, verbose: bool = False) -> list[str]:
         if verbose:
             for note in _notes(event):
                 lines.append(f"            {note}")
+            if writers and event.source == "flags" and event.ts not in annotated:
+                annotated.add(event.ts)
+                row = writers.get(event.ts)
+                if row is not None and (note := _writer_note(row)):
+                    lines.append(f"            {note}")
     lines.append("")
     lines.append(_summary(ordered))
     return lines
+
+
+def _writer_note(row: Mapping[str, object] | Row) -> str | None:
+    status = row["status"]
+    if status == "ambiguous_kind":
+        return f"writer: ambiguous ({row['votes']})"
+    if status == "ambiguous_version":
+        return f"writer: {row['kind']}, version unknown"
+    if status != "assigned":  # not_a_fetch: the client did not fetch, so there is no writer
+        return None
+    changes = row["changes"]
+    tail = (
+        "profile start" if changes is None else f"{_count(int(changes), 'change')} for this client"
+    )  # type: ignore[call-overload]
+    return f"writer: {row['kind']} {row['version']} ({row['how']}); {tail}"
+
+
+def query_writers(store: Store) -> dict[str, Row] | None:
+    """``flag_writers`` rows by pass timestamp; None for a database from before the table."""
+    try:
+        return {r["ts"]: r for r in store.rows("SELECT * FROM flag_writers")}
+    except OperationalError:
+        return None
 
 
 def _summary(events: Sequence[Event]) -> str:
