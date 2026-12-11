@@ -5,7 +5,8 @@ classified by its post-state, never by the diff the stored events show. Pure: th
 the passes, the session starts and the request activity.
 """
 
-from collections.abc import Mapping, Sequence
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Final
@@ -139,22 +140,59 @@ def _distance(a: Mapping[str, Any], b: Mapping[str, Any]) -> int:
     return len(diff_states(tracked(a), tracked(b)))
 
 
+def _diff_keys(old: Mapping[str, Any], new: Mapping[str, Any], keys: set[str]) -> list[Change]:
+    """``diff_states`` restricted to ``keys``: all that can differ when only they were touched."""
+    return diff_states({k: old[k] for k in keys if k in old}, {k: new[k] for k in keys if k in new})
+
+
+class _Timeline[T]:
+    """Items grouped by kind and sorted by time, so a window is two bisects instead of a scan."""
+
+    def __init__(self, items: Sequence[T], when: Callable[[T], datetime]) -> None:
+        by_kind: dict[str, list[T]] = {}
+        for item in sorted(items, key=when):  # stable: equal times keep their input order
+            by_kind.setdefault(item.kind, []).append(item)  # type: ignore[attr-defined]
+        self._items = by_kind
+        self._keys = {k: [when(i) for i in v] for k, v in by_kind.items()}
+
+    def window(
+        self, kind: str, lo: datetime | None, hi: datetime, *, lo_open: bool = False
+    ) -> Sequence[T]:
+        """Items of ``kind`` with ``lo <= time <= hi`` (``lo < time`` when ``lo_open``)."""
+        keys = self._keys.get(kind, [])
+        start = 0
+        if lo is not None:
+            start = bisect_right(keys, lo) if lo_open else bisect_left(keys, lo)
+        return self._items.get(kind, [])[start : bisect_right(keys, hi)]
+
+
+def _timeline[T](
+    items: "Sequence[T] | _Timeline[T]", when: Callable[[T], datetime]
+) -> "_Timeline[T]":
+    return items if isinstance(items, _Timeline) else _Timeline(items, when)
+
+
 def resolve_version(
     kind: str,
     ts: datetime,
     post: Mapping[str, Any],
     *,
     clients: tuple[Client, ...] | None,
-    launches: Sequence[SessionStart],
-    activity: Sequence[Activity],
+    launches: "Sequence[SessionStart] | _Timeline[SessionStart]",
+    activity: "Sequence[Activity] | _Timeline[Activity]",
     last_version: str | None,
     last_pass: datetime | None,
     profiles: Mapping[tuple[str, str], tuple[datetime, Mapping[str, Any]]],
+    drift: Mapping[tuple[str, str], set[str]] | None = None,
 ) -> tuple[str | None, str]:
-    """The version of ``kind`` that wrote the pass at ``ts``, and which rule decided it."""
-    launched = {
-        s.version for s in launches if s.kind == kind and ts < s.first_ts <= ts + LAUNCH_WINDOW
-    }
+    """The version of ``kind`` that wrote the pass at ``ts``, and which rule decided it.
+
+    ``drift`` (optional) maps a profile to the tracked keys that changed since its state was
+    taken; the distance then only looks at those instead of at the whole cache.
+    """
+    starts = _timeline(launches, lambda s: s.first_ts)
+    seen_activity = _timeline(activity, lambda a: a.ts)
+    launched = {s.version for s in starts.window(kind, ts, ts + LAUNCH_WINDOW, lo_open=True)}
     if len(launched) == 1:
         return launched.pop(), "launch"
     # An unknown version (`cli ?`) could be the writer, so it blocks a single known answer.
@@ -163,16 +201,16 @@ def resolve_version(
         return running.pop(), "running"
 
     if last_version is None:
-        recent = [a for a in activity if a.kind == kind and ts - RECENT_PROFILE <= a.ts <= ts]
+        recent = seen_activity.window(kind, ts - RECENT_PROFILE, ts)
         if not recent:
             return None, "ambiguous"
-        return max(recent, key=lambda a: a.ts).version, "only"
+        # The first of the latest-timed requests, as ``max`` over the input order would pick.
+        newest = recent[-1].ts
+        return next(a for a in recent if a.ts == newest).version, "only"
 
     candidates = {last_version}
     candidates |= {
-        a.version
-        for a in activity
-        if a.kind == kind and (last_pass is None or a.ts > last_pass) and a.ts <= ts + LAUNCH_WINDOW
+        a.version for a in seen_activity.window(kind, last_pass, ts + LAUNCH_WINDOW, lo_open=True)
     }
     candidates |= {
         v for (k, v), (seen, _) in profiles.items() if k == kind and ts - seen <= RECENT_PROFILE
@@ -180,9 +218,13 @@ def resolve_version(
     if len(candidates) == 1:
         return last_version, "only"
 
-    stateful = sorted(
-        (_distance(post, profiles[(kind, v)][1]), v) for v in candidates if (kind, v) in profiles
-    )
+    def distance(v: str) -> int:
+        state = profiles[(kind, v)][1]
+        if drift is not None and (kind, v) in drift:
+            return len(_diff_keys(state, post, drift[(kind, v)]))
+        return _distance(post, state)
+
+    stateful = sorted((distance(v), v) for v in candidates if (kind, v) in profiles)
     stateless = len(candidates) - len(stateful)
     if not stateful:
         return None, "ambiguous"
@@ -191,18 +233,6 @@ def resolve_version(
     if len(stateful) > 1:
         ok = ok and best * NEAREST_MARGIN < stateful[1][0]
     return (version, "nearest") if ok else (None, "ambiguous")
-
-
-def _post_states(baseline: Mapping[str, Any], passes: Sequence[FlagPass]) -> list[dict[str, Any]]:
-    cache, out = dict(baseline), []
-    for p in passes:
-        for c in p.changes:
-            if c.new is MISSING:
-                cache.pop(c.key, None)
-            else:
-                cache[c.key] = c.new
-        out.append(dict(cache))
-    return out
 
 
 def _is_fetch(p: FlagPass) -> bool:
@@ -217,20 +247,43 @@ def assign_writers(
     sessions: Sequence[SessionStart],
     activity: Sequence[Activity],
     signature: Sequence[SignatureKey] = SIGNATURE,
+    baseline_row: bool = True,
 ) -> list[Writer]:
-    """Replay the log forward: one :class:`Writer` for the baseline, then one per pass."""
-    entries = [FlagPass(baseline_ts, 0, (), None), *passes]
-    posts = [dict(baseline), *_post_states(baseline, passes)]
+    """Replay the log forward: one :class:`Writer` for the baseline, then one per pass.
+
+    ``baseline_row=False`` leaves the baseline's own row out (its time collided with a pass or
+    was unknown) but still starts the replay from the ``baseline`` cache. The cache is rolled
+    forward in place, so memory holds the cache and each profile's last state, not one per pass.
+    """
+    entries = [FlagPass(baseline_ts, 0, (), None)] if baseline_row else []
+    entries += passes
+    cache = dict(baseline)
+    launches = _Timeline(sessions, lambda s: s.first_ts)
+    requests = _Timeline(activity, lambda a: a.ts)
 
     # profile -> (ts of its latest pass, its post-state, state_ts, ts text)
     profiles: dict[tuple[str, str], tuple[datetime, dict[str, Any], str, str]] = {}
+    # profile -> tracked keys changed in the cache since its state was taken. Diffing a profile
+    # against the cache then costs the size of the change, not of the whole cache.
+    drift: dict[tuple[str, str], set[str]] = {}
     last: dict[str, tuple[str, datetime]] = {}  # kind -> (version, pass time) of the last assigned
     writers: list[Writer] = []
     # profile -> key -> (writer index, change index, time) of its latest unpaired change
     pending: dict[tuple[str, str], dict[str, tuple[int, int, datetime]]] = {}
     changes_of: dict[int, list[ProfileChange]] = {}
 
-    for i, (p, post) in enumerate(zip(entries, posts, strict=True)):
+    for i, p in enumerate(entries):
+        touched = set()
+        for c in p.changes:
+            if c.new is MISSING:
+                cache.pop(c.key, None)
+            else:
+                cache[c.key] = c.new
+            if c.key.startswith(("flags.", "experiment.")):
+                touched.add(c.key)
+        for moved in drift.values():
+            moved |= touched
+        post = cache
         when = datetime.fromisoformat(p.ts)
         if i > 0 and not _is_fetch(p):
             writers.append(Writer(p.ts, p.watermark, "not_a_fetch", None, None, None, "",
@@ -249,24 +302,31 @@ def assign_writers(
             when,
             post,
             clients=p.clients,
-            launches=sessions,
-            activity=activity,
+            launches=launches,
+            activity=requests,
             last_version=last_version,
             last_pass=last_when,
             profiles={k: (v[0], v[1]) for k, v in profiles.items()},
+            drift=drift,
         )
         if version is None:
             writers.append(Writer(p.ts, p.watermark, "ambiguous_version", kind, None, None, votes,
                                   None, None, None))  # fmt: skip
             continue
         key = (kind, version)
-        now = tracked(post)
         prior = profiles.get(key)
         if prior is None:
             prev_ts, state_ts = None, p.ts
+            now = tracked(post)
         else:
             prev_ts = prior[3]
-            diffs = diff_states(prior[1], now)
+            now = prior[1]
+            diffs = _diff_keys(now, post, drift[key])
+            for k in drift[key]:  # bring the profile's own state up to the cache, in place
+                if k in post:
+                    now[k] = post[k]
+                else:
+                    now.pop(k, None)
             found = [ProfileChange(c.key, c.old, c.new, "server") for c in diffs]
             state_ts = p.ts if diffs else prior[2]
             marks = pending.setdefault(key, {})
@@ -287,6 +347,7 @@ def assign_writers(
                     marks[c.key] = (i, j, when)
             changes_of[i] = found
         profiles[key] = (when, now, state_ts, p.ts)
+        drift[key] = set()
         last[kind] = (version, when)
         writers.append(Writer(p.ts, p.watermark, "assigned", kind, version, how, votes,
                               prev_ts, state_ts, None if prior is None else ()))  # fmt: skip

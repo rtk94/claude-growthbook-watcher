@@ -371,12 +371,12 @@ def build_v3(path, *, transcript):
 
 
 class TestSchemaV4:
-    def test_the_schema_version_is_four(self):
-        assert SCHEMA_VERSION == 4
+    def test_the_schema_version_is_at_least_four(self):
+        assert SCHEMA_VERSION >= 4
 
     def test_a_fresh_database_has_the_table_with_ref_as_primary_key(self, tmp_path):
         with Store(tmp_path / "cgw.db") as store:
-            assert store.schema_version() == 4
+            assert store.schema_version() == SCHEMA_VERSION
             info = store.rows("PRAGMA table_info(request_configs)")
         assert [r["name"] for r in info] == list(COLUMNS)
         assert [r["name"] for r in info if r["pk"]] == ["request_ref"]
@@ -386,7 +386,7 @@ class TestSchemaV4:
         db = tmp_path / "old.db"
         build_v3(db, transcript=transcript)
         with Store(db) as store:
-            assert store.schema_version() == 4
+            assert store.schema_version() == SCHEMA_VERSION
             (file,) = store.transcript_files().values()
         assert file["offset"] == 0 and file["size"] is None and file["mtime_ns"] is None
 

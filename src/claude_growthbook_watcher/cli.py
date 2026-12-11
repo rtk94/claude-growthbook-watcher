@@ -267,6 +267,15 @@ def _ingest(db_path: Path, *, full: bool) -> int:
         f"{stats.files_seen} files read, {stats.skipped_records} records skipped, "
         f"{stats.ties} ties, {stats.moved} moved"
     )
+    w = stats.writers
+    if stats.writers_failed:
+        print("writers: rebuild failed (see log)")
+    else:
+        print(
+            f"writers: {w.passes} passes (cli {w.cli}, desktop {w.desktop}), "
+            f"{w.ambiguous_kind} ambiguous kind, {w.ambiguous_version} unresolved version, "
+            f"{w.flaps} flaps"
+        )
     return 0
 
 
