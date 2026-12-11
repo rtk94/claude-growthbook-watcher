@@ -173,3 +173,28 @@ def describe_clients(scan: ClientScan) -> str:
         text = f"{client.kind} {client.version or '?'}"
         parts.append(f"{text} x{counts[client]}" if counts[client] > 1 else text)
     return "clients: " + ", ".join(parts) + (f" ({note})" if note else "")
+
+
+_CLIENT_PART = re.compile(r"^(\w+) (\?|\d+\.\d+\.\d+)(?: x\d+)?$")
+_NOTE = re.compile(r" \(\d+ processes? unreadable\)$")
+
+
+def parse_clients(detail: str | None) -> tuple[Client, ...] | None:
+    """The inverse of :func:`describe_clients`, read from a stored event detail (ADR 0006).
+
+    ``None`` when there is no ``clients:`` segment or it says nothing usable (``unknown``,
+    ``none running``). A count is not repeated: one entry per distinct client. ``?`` is an unknown
+    version.
+    """
+    if not detail or "clients: " not in detail:
+        return None
+    text = _NOTE.sub("", detail.split("clients: ", 1)[1].split(";", 1)[0].strip())
+    found: list[Client] = []
+    for part in text.split(", "):
+        match = _CLIENT_PART.match(part.strip())
+        if match is None:  # unknown (...), none running, or something we do not know
+            return None
+        client = Client(match.group(1), None if match.group(2) == "?" else match.group(2))
+        if client not in found:
+            found.append(client)
+    return tuple(found) or None
