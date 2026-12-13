@@ -21,9 +21,17 @@ shortage, not a bug; the output shows the counts. The schema is still v5.
     It was 14 s and 21 s before placebo splits were made once and capped at 30 per change.
   - `scripts/impact_null_sim.py` reproduces the ADR's false-positive table (about 10% at equal
     session counts, 0% when placebos are mismatched or duplicated and so excluded).
+  - ADR fact 4, session-start half (Test A, 2026-12-13, one trial, headless `claude -p` 2.1.346,
+    scratch dir): Desktop passed at 03:03:12 UTC (270 changes). The CLI launched at 03:03:34.98 and
+    opened `~/.claude.json` at once, refetched at 03:03:36.19 (255 changes, 239 reversing Desktop's)
+    and made its first API request at 03:03:39.34, so the request ran after the CLI's own refetch,
+    not on Desktop's set. Probe: inotify OPEN/ACCESS on the file (shows reads, not values).
+    Not shown: that the in-memory flags came from that fetch, an interactive session, a failed
+    fetch falling back to the cache, the 16 non-reversing changes.
 - Built, not verified:
   - Any `unchecked`, `no_evidence` or `shifted` verdict on real data: none has ever been produced.
-  - ADR fact 4: whether a running session re-reads flags from the cache.
+  - ADR fact 4, mid-session half: whether a *running* session re-reads flags from the cache
+    (Test B, below, is set up; result not in yet).
   - Whether a split inside one state is exchangeable with a change between two states.
 
 ## Next step
@@ -34,9 +42,51 @@ runs over months (`cgw impact` itself does not use it). Reproduce first with
 ## Then
 - Re-run `cgw impact -v` once the log has weeks of traffic; look for groups with 3 or more
   sessions per side, then for 9 placebos. Try `--new-sessions-only` beside the default.
-- Fact 4: one controlled observation (a live session across a known flag change).
+- Fact 4 mid-session (Test B): idle interactive CLI in tmux session `cgwB`, probe log at
+  `/tmp/claude-1000/s/780848915802/scratchpad/probeB.log` (scratchpad; copy results out). See below.
 - #26 account fingerprint (replaces the `suspect` heuristic), #27 `clientDataCacheSlots`.
 - Reddit post draft (path in `CLAUDE.local.md`); could mention `cgw impact`.
+
+## Test A and B confound: Desktop was on a different account
+Rich reported on 2026-12-13 (about 03:13 UTC) that Desktop had been signed in to a different account
+than the CLI during these runs; both are on the same account now. The sign-in time is not recorded.
+Flag sets differ by account, so the Desktop-vs-CLI differences in Test A (03:03:12) and in Test B's
+Desktop pass (03:09:28) may be account differences, not client differences. Test A still shows that
+a new CLI refetches within about a second of starting; it does not show that Desktop's set is
+what a same-account Desktop writes. Redo both from a Desktop pass made after the sign-in.
+
+Test A rerun (same account, 2026-12-13 03:14:55.99 UTC launch, `claude -p` in scratchpad `testA2`):
+the CLI wrote a flags fetch stamped 03:14:56.207 (0.2 s after launch), `cgw` logged a 258-change
+pass, first API request at 03:14:57.39. No Desktop pass was logged between 03:12:43 and the launch,
+so it is NOT established that the cache held a same-account Desktop set before the CLI started;
+the 258 changes only show the pre-launch cache differed from the CLI's set. Writer of the
+pre-launch state: read `flag_writers` after the next `cgw ingest`.
+
+Test A, clean run (same account per Rich, 2026-12-13 UTC, `claude -p` 2.1.346, scratchpad `testA3`):
+Desktop 2.1.345 fetched at 03:15:53.66 (pass 258 changes, reversing 258 of 258 of the CLI's
+03:14:57 pass). CLI launched 03:17:27.91; its fetch is stamped 03:17:28.12 (0.2 s later), pass of
+258 changes reversing 258 of 258 of Desktop's, first API request 03:17:29.32 (1.2 s after the
+fetch). So on one account Desktop and CLI hold two sets 258 keys apart, the cache held Desktop's
+when the CLI started, and the CLI's first request ran on its own refetched set. Caveats: one
+headless trial per condition; no flag pass between Desktop's and the launch, but unlogged writes
+by other processes (03:16:54, 03:17:04) were not ruled out as touching the file; values the
+session used in memory are inferred from timing.
+Test B so far: `cgwB` (pid 241515) wrote nothing after 03:08, through two Desktop passes (03:09:28
+other account, 03:15:53 same account) and one more prompt. Not yet judged: its next hourly refetch.
+
+## Test B protocol (mid-session re-read)
+Started 2026-12-13 03:07 UTC: interactive `claude` in tmux `cgwB` (cwd scratchpad `testA`), one
+warm-up prompt sent, now idle; its start-up refetch was the 03:07:59 pass. Probe (inotify OPEN,
+MOVED_TO, CLOSE_WRITE on `~/.claude.json`, 3 h, ends about 06:07 UTC) logs to `probeB.log`.
+1. Wait for a Desktop pass (`cgw report -v --since 1h`; `flag_writers.kind='desktop'`), or trigger
+   one by opening Desktop's Code tab.
+2. Without touching the session, see whether the idle CLI opens or rewrites the file on its own and
+   whether a CLI pass undoes Desktop's within minutes (an idle session still refetches hourly, so
+   judge by lag after Desktop's pass, not by the pass alone).
+3. Then send the session one more prompt and compare its request's joined flag set and
+   `request_configs` with the warm-up's (`cgw sessions -v`).
+4. Clean up: `tmux kill-session -t cgwB`; the probe exits by itself.
+Limits: the probe shows reads, not which process or what was done with the values.
 
 ## Open questions / blockers
 - None blocking.
