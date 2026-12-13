@@ -74,6 +74,12 @@ session used in memory are inferred from timing.
 Test B so far: `cgwB` (pid 241515) wrote nothing after 03:08, through two Desktop passes (03:09:28
 other account, 03:15:53 same account) and one more prompt. Not yet judged: its next hourly refetch.
 
+Test B ended early: Rich rebooted at about 03:55 UTC on 2026-12-13, before `cgwB`'s hourly refetch
+(due about 04:07). Up to then `cgwB` had written nothing since 03:08. Result: inconclusive, not
+negative. Probe logs are kept in `~/.cache/cgw-factfour/`. To redo: start a fresh interactive CLI in
+tmux, wait through one hourly refetch with the probe running, and see whether a Desktop pass in
+between survives it.
+
 ## Test B protocol (mid-session re-read)
 Started 2026-12-13 03:07 UTC: interactive `claude` in tmux `cgwB` (cwd scratchpad `testA`), one
 warm-up prompt sent, now idle; its start-up refetch was the 03:07:59 pass. Probe (inotify OPEN,
