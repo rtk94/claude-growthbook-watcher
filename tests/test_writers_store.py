@@ -37,6 +37,7 @@ from claude_growthbook_watcher.store import _V1, _V2, _V3, _V4, SCHEMA_VERSION, 
 from claude_growthbook_watcher.times import utc_iso
 from claude_growthbook_watcher.writers import (
     ABSENT,
+    HEADLESS_SIGNATURE,
     PRESENT,
     SIGNATURE,
     Activity,
@@ -331,11 +332,13 @@ class TestWriterInputs:
         assert sorted(inputs.sessions, key=lambda s: s.first_ts) == [
             SessionStart("cli", at(-30), V),
             SessionStart("desktop", at(-10), "2.1.335"),
+            SessionStart("headless", at(-5), V),
         ]
         assert sorted(inputs.activity, key=lambda a: a.ts) == [
             Activity("cli", at(-30), V),
             Activity("cli", at(-20), V),
             Activity("desktop", at(-10), "2.1.335"),
+            Activity("headless", at(-5), V),
         ]
 
     def test_a_session_starts_at_its_first_record_and_takes_its_first_requests_version(self, store):
@@ -493,6 +496,15 @@ class TestRebuild:
         assert (stats.passes, stats.ambiguous_kind, stats.ambiguous_version) == (1, 1, 0)
         assert (stats.cli, stats.desktop) == (0, 0)
 
+    def test_a_headless_pass_is_stored_and_counted_as_its_own_kind(self, store):
+        seed_session(store, "run", "sdk-cli", [("mr", 0.02, V)])  # 1.2 s after the pass
+        state = {k: v for k, v in HEADLESS_SIGNATURE.items() if v is not ABSENT}
+        Log(store).baseline(state | {"flags.stable": 1}, 0)
+        stats = store.rebuild_writers()
+        (row,) = store.rows("SELECT * FROM flag_writers")
+        assert (row["kind"], row["version"], row["how"]) == ("headless", V, "launch")
+        assert (stats.cli, stats.desktop, stats.headless) == (0, 0, 1)
+
     def test_a_kind_without_a_version_is_counted_as_unresolved(self, store):
         Log(store).baseline(sig_state("cli"), 0)  # no session, no request, no clients
         stats = store.rebuild_writers()
@@ -593,7 +605,7 @@ class TestReplaceWriters:
 # ------------------------------------------------------------------ cgw ingest
 
 WRITERS_LINE = re.compile(
-    r"^writers: \d+ passes \(cli \d+, desktop \d+\), \d+ ambiguous kind, "
+    r"^writers: \d+ passes \(cli \d+, desktop \d+, headless \d+\), \d+ ambiguous kind, "
     r"\d+ unresolved version, \d+ flaps$",
     re.M,
 )
@@ -645,15 +657,16 @@ class TestIngest:
         assert main(["ingest"]) == 0
         out = capsys.readouterr().out
         assert (
-            "writers: 8 passes (cli 4, desktop 4), 0 ambiguous kind, 0 unresolved version, 0 flaps"
-            in out.splitlines()
+            "writers: 8 passes (cli 4, desktop 4, headless 0), "
+            "0 ambiguous kind, 0 unresolved version, 0 flaps" in out.splitlines()
         )
 
     def test_the_line_is_printed_with_zeros_on_a_database_without_flags(self, env, capsys):
         assert main(["ingest"]) == 0
         line = WRITERS_LINE.search(capsys.readouterr().out)
         assert line and line.group(0) == (
-            "writers: 0 passes (cli 0, desktop 0), 0 ambiguous kind, 0 unresolved version, 0 flaps"
+            "writers: 0 passes (cli 0, desktop 0, headless 0), "
+            "0 ambiguous kind, 0 unresolved version, 0 flaps"
         )
 
     def test_the_rebuild_runs_on_a_second_ingest_that_reads_nothing_and_sees_new_events(self, env):

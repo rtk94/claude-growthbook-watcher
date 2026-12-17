@@ -29,7 +29,7 @@ from .writers import (
     assign_writers,
 )
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 # One tuple of statements per schema version, all above the version found run inside one
 # transaction. Not executescript(): pysqlite commits any open transaction before running a script,
@@ -185,7 +185,10 @@ _V5 = (
 # Issue #31: only the views change (a faster `flag_passes_during`, same values).
 _V6 = _view_statements()
 
-_MIGRATIONS = (_V1, _V2, _V3, _V4, _V5, _V6)
+# Issue #47: `sdk-cli` sessions map to the kind `headless`; the views hold that mapping.
+_V7 = _view_statements()
+
+_MIGRATIONS = (_V1, _V2, _V3, _V4, _V5, _V6, _V7)
 
 # Ownership upserts (ADR 0003 section 2): the stored row is replaced, whole, only by a copy with a
 # strictly earlier ts, or the same ts and a smaller session id. Order-independent and idempotent.
@@ -356,6 +359,7 @@ class WriterStats:
     passes: int = 0  # rows, the baseline and the `not_a_fetch` ones included
     cli: int = 0  # assigned rows
     desktop: int = 0
+    headless: int = 0
     ambiguous_kind: int = 0
     ambiguous_version: int = 0
     flaps: int = 0  # change rows marked flap, so a pair counts 2
@@ -817,6 +821,7 @@ class Store:
                 if w.status == "assigned":
                     stats.cli += w.kind == "cli"
                     stats.desktop += w.kind == "desktop"
+                    stats.headless += w.kind == "headless"
                 elif w.status == "ambiguous_kind":
                     stats.ambiguous_kind += 1
                 elif w.status == "ambiguous_version":

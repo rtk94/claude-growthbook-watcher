@@ -67,8 +67,9 @@ change?" has an answer with a timestamp and a likely cause.
   | `startup_gap` | The change happened while `cgw` wasn't running |
   | `unknown` | None of the above |
 
-- **Tells Claude Code clients apart.** The CLI and Claude Desktop share one flag cache but are
-  served different flag sets, so the cache flips between them about once an hour. `cgw ingest`
+- **Tells Claude Code clients apart.** The CLI, headless runs (`claude -p`) and Claude Desktop share
+  one flag cache but are served different flag sets, so the cache flips between them about once an
+  hour. `cgw ingest`
   assigns each fetch to the client and version that wrote it, and keeps a flag timeline per client.
   A per-client `server` change means that client's own flags changed since its previous fetch.
   On the author's machine this turned 4,013 cache-level changes in one day into 228 real ones
@@ -265,7 +266,8 @@ flowchart LR
   `/model` and `/effort` entries in recent session transcripts, read from the end and only as far
   back as needed.
 - **Per client.** Each flag fetch is assigned to a client kind from 12 flags whose values always
-  differ between the CLI and Desktop, and to a version from launches and running processes.
+  differ between the CLI and Desktop, or from 11 that mark a headless run (`claude -p`), and to a
+  version from launches and running processes.
   Changes are then diffed against that same client's previous fetch. Stored events are never
   rewritten: the per-client tables are rebuilt from them on every `cgw ingest`.
 - **Fail safe.** A source that is missing, half-written or malformed is skipped with the stored

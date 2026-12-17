@@ -14,6 +14,14 @@ All notable changes are recorded here. The format follows
   no transcript re-read): upgrade the installed tool and restart the service before a newer build
   opens the database.
 
+### Fixed
+
+- Headless runs (`claude -p`) are a client kind of their own, `headless`, instead of being taken for
+  Claude Desktop ([#47], [ADR 0006](docs/adr/0006-per-client-flag-state.md) amendment). On the
+  author's log 496 of the 807 `server` changes credited to Desktop were false. `sdk-cli` sessions now
+  get their own flag state in `cgw sessions`. The next ingest corrects the history. Schema v7 (views
+  only), with the same upgrade order as v6.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -128,3 +136,4 @@ First public version.
 [#19]: https://github.com/rtk94/claude-growthbook-watcher/issues/19
 [#21]: https://github.com/rtk94/claude-growthbook-watcher/issues/21
 [#31]: https://github.com/rtk94/claude-growthbook-watcher/issues/31
+[#47]: https://github.com/rtk94/claude-growthbook-watcher/issues/47

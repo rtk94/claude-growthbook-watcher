@@ -14,6 +14,7 @@ from claude_growthbook_watcher.writers import (
     ABSENT,
     ENTRYPOINT_KINDS,
     FLAP_WINDOW,
+    HEADLESS_SIGNATURE,
     LAUNCH_WINDOW,
     NEAREST_MARGIN,
     PRESENT,
@@ -111,7 +112,11 @@ class TestConstants:
         assert NEAREST_MARGIN == 2
 
     def test_entrypoints_map_to_kinds(self):
-        assert dict(ENTRYPOINT_KINDS) == {"cli": "cli", "claude-desktop": "desktop"}
+        assert dict(ENTRYPOINT_KINDS) == {
+            "cli": "cli",
+            "claude-desktop": "desktop",
+            "sdk-cli": "headless",
+        }
 
     def test_present_and_absent_are_distinct_sentinels(self):
         assert PRESENT is not ABSENT
@@ -236,6 +241,172 @@ class TestVoteKind:
     def test_a_value_matching_neither_expectation_is_no_vote(self):
         state = {**sig_state(8, 0), SIG[8].key: "something else"}
         assert dict(vote_kind(state, SIG).votes) == {"cli": 8, "desktop": 0}
+
+
+# --- headless runs (issue #47) -------------------------------------------------------------------
+
+
+def headless_keys(n: int) -> dict:
+    """A state matching exactly ``n`` entries of the headless signature (an ABSENT entry first,
+    which an otherwise empty state always matches)."""
+    state = {k: "other" for k, want in HEADLESS_SIGNATURE.items() if want is ABSENT}
+    for key in sorted(HEADLESS_SIGNATURE, key=lambda k: HEADLESS_SIGNATURE[k] is not ABSENT)[:n]:
+        if HEADLESS_SIGNATURE[key] is ABSENT:
+            del state[key]
+        else:
+            state[key] = HEADLESS_SIGNATURE[key]
+    return state
+
+
+def real_state(kind: str, **extra) -> dict:
+    """A cache state as the real signatures describe ``kind``. A headless set also satisfies most
+    of the Desktop column, as observed: 2 votes for the CLI and 9 for Desktop."""
+    state: dict = {}
+    for entry in SIGNATURE:
+        want = entry.cli if kind == "cli" else entry.desktop
+        if want is not ABSENT:
+            state[entry.key] = True if want is PRESENT else want
+    for key, want in HEADLESS_SIGNATURE.items():
+        if kind == "headless":
+            state.pop(key, None)
+            if want is not ABSENT:
+                state[key] = want
+        elif want is False:
+            state[key] = True
+    return state | extra
+
+
+#: The signature keys of a real headless pass (2.1.351, 2026-12-17), written out: a fixture built
+#: from HEADLESS_SIGNATURE could not notice a wrong value in it.
+OBSERVED_HEADLESS = {
+    "flags.bot_protected_tengu_velvet_harbor": True,
+    "flags.tengu_cobalt_plinth_whin": False,
+    "flags.tengu_drifting_valley": False,
+    "flags.tengu_encapsulated_sphinx": False,
+    "flags.tengu_joyful_otter": False,
+    "flags.tengu_lantern_spool": False,
+    "flags.tengu_mossy_lake": "off",
+    "flags.tengu_nifty_lemur.enabled": False,
+    "flags.tengu_quiet_dolphin": False,
+    "flags.tengu_sepia_moth": False,
+    "flags.tengu_sunny_locket.mode": "off",
+    "flags.tengu_swirling_spark": "off",
+    "flags.tengu_toasty_breeze.enabled": False,
+    "flags.tengu_virtual_gosling": False,
+    "flags.tengu_wiggly_crystal": False,
+    "flags.tengu_wobbly_petal.sdkHosts": True,
+}
+
+
+class TestHeadless:
+    def test_an_observed_headless_set_matches_the_whole_signature(self):
+        vote = vote_kind(OBSERVED_HEADLESS)
+        assert vote.kind == "headless"
+        assert dict(vote.votes) == {"cli": 2, "desktop": 9, "headless": 11}
+
+    def test_the_signature_has_eleven_tracked_keys(self):
+        assert len(HEADLESS_SIGNATURE) == 11
+        assert all(k.startswith(("flags.", "experiment.")) for k in HEADLESS_SIGNATURE)
+        assert not any("velvet_hammer" in k for k in HEADLESS_SIGNATURE)
+
+    @pytest.mark.parametrize("kind", ["cli", "desktop", "headless"])
+    def test_each_real_set_reads_as_its_own_kind(self, kind):
+        assert vote_kind(real_state(kind)).kind == kind
+
+    def test_a_headless_set_looks_like_desktop_to_the_two_kind_table(self):
+        votes = vote_kind(real_state("headless")).votes
+        assert dict(votes) == {"cli": 2, "desktop": 9, "headless": 11}  # why #47 happened
+
+    @pytest.mark.parametrize(
+        ("matched", "kind"),
+        [(11, "headless"), (9, "headless"), (8, None), (4, None), (3, "desktop"), (0, "desktop")],
+    )
+    def test_a_partial_match_is_ambiguous_not_desktop(self, matched, kind):
+        # A decaying signature must fail loudly, not fall back to calling the pass Desktop's.
+        state = {**sig_state(0, 12), **headless_keys(matched)}
+        assert vote_kind(state, SIG).kind == kind
+
+    @pytest.mark.parametrize(
+        ("matched", "kind"), [(11, None), (9, None), (8, "cli"), (4, "cli"), (2, "cli")]
+    )
+    def test_a_clear_cli_set_stays_the_clis_unless_the_headless_table_is_sure(self, matched, kind):
+        # The CLI matches 2 of the 11 as it is: two more flags rolled out must not lose it.
+        state = {**sig_state(12, 0), **headless_keys(matched)}
+        assert vote_kind(state, SIG).kind == kind
+
+    @pytest.mark.parametrize(
+        ("starts", "version"),
+        [
+            ([(-0.5, V)], V),  # the prompt is logged before the pass: 5 of 7 observed
+            ([(3.1, V)], V),
+            ([(-0.1, V), (22.6, V2)], V),  # the next run is not this pass's writer
+            ([(-23.2, V2), (-0.1, V), (22.6, V2)], V),
+            ([(-4, V2), (1, V)], V),  # two runs at once: the nearest
+            ([(-1, V), (6, V2)], V),  # nearest, not latest
+            ([(-10, V)], V),
+            ([(10, V)], V),
+            ([(-10.1, V)], None),
+            ([(10.1, V)], None),
+        ],
+    )
+    def test_the_writer_is_the_run_that_started_nearest_the_pass(self, starts, version):
+        out = run(
+            [(T0, real_state("cli")), (T0 + HOUR, real_state("headless"))],
+            sessions=[
+                SessionStart("headless", T0 + HOUR + timedelta(seconds=s), v) for s, v in starts
+            ],
+            signature=SIGNATURE,
+        )
+        assert (out[1].kind, out[1].version) == ("headless", version)
+        assert out[1].how == ("launch" if version else None)
+
+    def test_an_interactive_launch_still_only_counts_after_the_pass(self):
+        # Its first record is the user's first prompt, so a session already under way did not
+        # just launch.
+        out = run(
+            [(T0, real_state("desktop")), (T0 + HOUR, real_state("cli"))],
+            sessions=[SessionStart("cli", T0 + HOUR - timedelta(seconds=1), V2)],
+            signature=SIGNATURE,
+        )
+        assert out[1].how != "launch"
+
+    def test_a_headless_pass_between_two_desktop_passes_changes_neither_timeline(self):
+        desktop = real_state("desktop", **{"flags.knob": 1})
+        out = run(
+            [
+                (T0, desktop),
+                (T0 + HOUR, real_state("headless", **{"flags.knob": 2})),
+                (T0 + 2 * HOUR, desktop),
+            ],
+            sessions=[SessionStart("headless", T0 + HOUR + timedelta(seconds=2), V2)],
+            signature=SIGNATURE,
+        )
+        assert [(w.status, w.kind, w.version, w.how) for w in out] == [
+            ("assigned", "desktop", V, "only"),
+            ("assigned", "headless", V2, "launch"),
+            ("assigned", "desktop", V, "only"),
+        ]
+        assert out[1].changes is None  # the first pass of its own profile
+        assert out[2].changes == ()
+        assert out[1].votes == "cli=2 desktop=9 headless=11"
+        assert out[0].votes == "cli=0 desktop=12"
+
+    def test_two_headless_passes_report_what_the_server_changed_between_them(self):
+        out = run(
+            [
+                (T0, real_state("cli")),
+                (T0 + HOUR, real_state("headless", **{"flags.knob": 1})),
+                (T0 + 2 * HOUR, real_state("cli")),
+                (T0 + 3 * HOUR, real_state("headless", **{"flags.knob": 2})),
+            ],
+            sessions=[
+                SessionStart("headless", T0 + HOUR + timedelta(seconds=2), V),
+                SessionStart("headless", T0 + 3 * HOUR + timedelta(seconds=2), V),
+            ],
+            signature=SIGNATURE,
+        )
+        assert out[3].changes == (server("flags.knob", 1, 2),)
+        assert out[2].changes == ()
 
 
 # --- resolve_version -----------------------------------------------------------------------------
