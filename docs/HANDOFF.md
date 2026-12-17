@@ -1,4 +1,4 @@
-# Handoff: 2026-12-11
+# Handoff: 2026-12-16
 
 ## Where things stand
 `cgw impact` is released as v0.4.0 (tagged and published 2026-12-11; ADR 0007 accepted; PRs #37 to
@@ -8,7 +8,12 @@
 against placebos. On the live log it reads 39 cli groups: 36 `insufficient`, 3 `suspect`. It cannot
 judge anything yet: no stratum has 3 sessions on each side (most any group has is 2), and each
 version offers at most 2 placebo splits against the 9 that `shifted` needs. That is a data
-shortage, not a bug; the output shows the counts. The schema is still v5.
+shortage, not a bug; the output shows the counts.
+
+2026-12-16: #31's quadratic `session_metrics` is fixed on branch `perf/session-metrics-31` (schema
+v6, views only). The cause was `flag_passes_during`, not `session_base`. A synthetic year reads in
+about 2 s instead of 339 s; a migrated copy of the live database gave identical rows. The live
+database and the installed service were still v5 / 0.4.0 when this was written.
 
 ## Verified vs built
 - Verified:
@@ -35,9 +40,12 @@ shortage, not a bug; the output shows the counts. The schema is still v5.
   - Whether a split inside one state is exchangeable with a change between two states.
 
 ## Next step
-#31: `session_metrics` is ~67 s on a synthetic year, mostly `session_base`. Fix it before Phase 3
-runs over months (`cgw impact` itself does not use it). Reproduce first with
-`scripts/synthetic_year.py build DB` under `~/.cache`, then `cgw sessions` against it.
+After the #31 PR merges: upgrade the installed tool and restart `cgw` (commands in
+`CLAUDE.local.md`) *before* any v6 build write-opens the live database. Until then do not run
+`uv run cgw ingest` or `uv run cgw watch` from a checkout: the installed 0.4.0 refuses v6.
+
+Left of #31: `cgw sessions --since 24h` takes about 1.25 s at a synthetic year, target < 1 s; the
+view computes every session before the date filter applies.
 
 ## Then
 - Re-run `cgw impact -v` once the log has weeks of traffic; look for groups with 3 or more

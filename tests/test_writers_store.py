@@ -168,11 +168,11 @@ CLIENT_CHANGES = (
 
 
 class TestSchemaV5:
-    def test_the_schema_version_is_five(self):
-        assert SCHEMA_VERSION == 5
+    def test_the_schema_version_is_at_least_five(self):
+        assert SCHEMA_VERSION >= 5
 
     def test_a_fresh_database_has_both_tables_with_the_adr_columns(self, store):
-        assert store.schema_version() == 5
+        assert store.schema_version() == SCHEMA_VERSION
         writers = store.rows("PRAGMA table_info(flag_writers)")
         assert tuple(r["name"] for r in writers) == FLAG_WRITERS
         assert [r["name"] for r in writers if r["pk"]] == ["ts"]
@@ -203,7 +203,7 @@ class TestSchemaV5:
         assert all(row[5] > 0 for row in before)
 
         with Store(db) as upgraded:
-            assert upgraded.schema_version() == 5
+            assert upgraded.schema_version() == SCHEMA_VERSION
             assert upgraded.rows("SELECT COUNT(*) AS n FROM flag_writers")[0]["n"] == 0
             assert upgraded.rows("SELECT COUNT(*) AS n FROM client_flag_changes")[0]["n"] == 0
         conn = sqlite3.connect(db)
@@ -218,7 +218,7 @@ class TestSchemaV5:
             pass
         conn = sqlite3.connect(db)
         found = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        assert found == ("5",)
+        assert found == (str(SCHEMA_VERSION),)
         conn.close()
         monkeypatch.setattr(store_mod, "SCHEMA_VERSION", 4)  # what a v4 build believes
         with pytest.raises(RuntimeError, match="newer"):

@@ -6,6 +6,14 @@ All notable changes are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `cgw sessions` no longer slows down quadratically as the log grows ([#31]): the
+  `session_metrics` view counts a session's flag passes with an index range search. On a synthetic
+  year a full read takes about 2 s instead of 339 s; the values are the same. Schema v6 (views only,
+  no transcript re-read): upgrade the installed tool and restart the service before a newer build
+  opens the database.
+
 ## [0.4.0] - 2026-12-11
 
 ### Added
@@ -119,3 +127,4 @@ First public version.
 [#15]: https://github.com/rtk94/claude-growthbook-watcher/issues/15
 [#19]: https://github.com/rtk94/claude-growthbook-watcher/issues/19
 [#21]: https://github.com/rtk94/claude-growthbook-watcher/issues/21
+[#31]: https://github.com/rtk94/claude-growthbook-watcher/issues/31

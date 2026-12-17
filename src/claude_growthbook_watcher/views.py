@@ -201,6 +201,8 @@ def statements() -> tuple[str, ...]:
                    COALESCE(SUM(tr.is_error = 1), 0) AS tool_errors
             FROM tool_calls tc LEFT JOIN tool_results tr ON tr.tool_use_id = tc.tool_use_id
             GROUP BY tc.session_id) t ON t.session_id = b.session_id"""
+    # flag_passes_during reads events, not flag_passes: SQLite does not push the session's time
+    # range into that view's GROUP BY, so it regrouped the whole log once per session (#31).
     session_metrics = f"""CREATE VIEW session_metrics AS
         WITH z AS MATERIALIZED (
             SELECT g.*, {_kind_of("g.entrypoint")} AS client_kind,
@@ -213,8 +215,9 @@ def statements() -> tuple[str, ...]:
         SELECT y.*,
                {_watermark("y.coverage_start", "y.start_ts")} AS flags_wm_start,
                {_watermark("y.coverage_settled", "y.settled_ts")} AS flags_wm_settled,
-               (SELECT COUNT(*) FROM flag_passes p
-                WHERE p.ts > y.start_ts AND p.ts <= y.end_ts) AS flag_passes_during,
+               (SELECT COUNT(DISTINCT e.ts) FROM events e
+                WHERE e.source = 'flags' AND e.ts > y.start_ts AND e.ts <= y.end_ts)
+                   AS flag_passes_during,
                {_client_column("watermark", "y.client_coverage_start", "y.client_pass_start")}
                    AS client_wm_start,
                {_client_column("state_ts", "y.client_coverage_start", "y.client_pass_start")}

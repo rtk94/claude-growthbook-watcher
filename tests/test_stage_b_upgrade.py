@@ -67,3 +67,35 @@ def test_upgrading_twice_changes_nothing(tmp_path):
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT COUNT(*) FROM collector_runs").fetchone() == (1,)
     conn.close()
+
+
+def test_a_v5_database_gets_the_current_views_and_keeps_its_offsets(tmp_path):
+    def views(path):
+        conn = sqlite3.connect(path)
+        try:
+            return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'view'"))
+        finally:
+            conn.close()
+
+    fresh, db = tmp_path / "fresh.db", tmp_path / "cgw.db"
+    for path in (fresh, db):
+        with Store(path):
+            pass
+    conn = sqlite3.connect(db)
+    conn.execute("DROP VIEW session_metrics")
+    conn.execute("CREATE VIEW session_metrics AS SELECT 'v5' AS session_id")  # a stale view
+    conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
+    conn.execute(
+        "INSERT INTO transcript_files (path, dev, inode, size, mtime_ns, offset)"
+        " VALUES ('/x/a.jsonl', 1, 2, 300, 12345, 300)"
+    )
+    conn.commit()
+    files = conn.execute("SELECT * FROM transcript_files").fetchall()
+    conn.close()
+
+    with Store(db) as store:
+        assert store.schema_version() == SCHEMA_VERSION == 6
+    assert views(db) == views(fresh)
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT * FROM transcript_files").fetchall() == files
+    conn.close()
