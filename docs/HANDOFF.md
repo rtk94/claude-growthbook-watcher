@@ -33,6 +33,7 @@ merge since 2026-12-17 03:27 UTC (it still reports 0.4.0; the version was not bu
     opened `~/.claude.json` at once, refetched at 03:03:36.19 (255 changes, 239 reversing Desktop's)
     and made its first API request at 03:03:39.34, so the request ran after the CLI's own refetch,
     not on Desktop's set. Probe: inotify OPEN/ACCESS on the file (shows reads, not values).
+    The CLI was headless, which has its own flag set (see the correction below and #47).
     Not shown: that the in-memory flags came from that fetch, an interactive session, a failed
     fetch falling back to the cache, the 16 non-reversing changes.
 - Built, not verified:
@@ -42,7 +43,9 @@ merge since 2026-12-17 03:27 UTC (it still reports 0.4.0; the version was not bu
   - Whether a split inside one state is exchangeable with a change between two states.
 
 ## Next step
-Finish Test B (second run, below): it needs a Desktop pass, then one more prompt.
+#47: headless runs (`claude -p`, entrypoint `sdk-cli`) are assigned to Desktop. One such pass made 248
+of the 807 `server` changes credited to Desktop, so distrust Desktop's changes until it is fixed.
+Then finish Test B (second run, below).
 
 ## Then
 - Re-run `cgw impact -v` once the log has weeks of traffic; look for groups with 3 or more
@@ -51,6 +54,13 @@ Finish Test B (second run, below): it needs a Desktop pass, then one more prompt
   on the live log). The view computes every session before the date filter applies. Low urgency.
 - #26 account fingerprint (replaces the `suspect` heuristic), #27 `clientDataCacheSlots`.
 - Reddit post draft (path in `CLAUDE.local.md`); could mention `cgw impact`.
+
+## Correction to Test A (found 2026-12-17)
+All three Test A launches were headless. Their passes vote `cli=2 desktop=9`, unlike an interactive CLI
+(`cli=10` to `12`) or Desktop (`desktop=11` or `12`). So Test A compares Desktop with a *headless* CLI:
+"two sets 258 keys apart" below is about those two, not about the interactive CLI. What stands: a
+newly started CLI refetches about 0.2 s after launch, before its first request (the interactive
+launch of Test B's second run also fetched 0.2 s after launch).
 
 ## Test A and B confound: Desktop was on a different account
 Rich reported on 2026-12-13 (about 03:13 UTC) that Desktop had been signed in to a different account
@@ -91,14 +101,22 @@ prompt at 03:30:02, then idle. Its own fetch is stamped 03:29:48.075, flag set `
 are in `~/.cache/cgw-factfour/`: `probe2.py`, log `probeB2.log` (tmux `cgwProbe`, ends by itself
 after 8 h, about 11:30 UTC). The probe logs opens, names each writer by the pid in Claude Code's temp
 file name, and after each rewrite logs the fetch time and a hash of the whole flag set.
-1. Trigger a Desktop pass (open Desktop's Code tab, same account). Expect a `SNAP` line with a new
-   fetch time and hash, and `flag_writers.kind='desktop'` after the next ingest.
-2. Leave `cgwB` idle through its next refetch (the first run expected one about an hour after the
-   last). Does pid 760361 write a new fetch time, and does the hash go back to a CLI set?
-3. With Desktop's set in the cache and before that refetch, send one more prompt. Compare the
-   request's `request_configs` row with the warm-up's. A difference suggests a re-read; no
-   difference proves little unless a flag that differs is known to change the request.
-4. Clean up: `tmux kill-session -t cgwB; tmux kill-session -t cgwProbe`.
+
+Desktop could not be used (sign-in was down), so another client supplied the foreign set: a headless
+CLI 2.1.348 on the same login. UTC times, 2026-12-17:
+- 03:34:21 control prompt to `cgwB`, cache still holding its own set.
+- 03:34:41.877 fetch by the headless CLI (pid 775733): set `4bb04e1f11`, 53 tracked changes.
+- 03:34:50 test prompt to `cgwB`. `cgwB` wrote nothing to `~/.claude.json` for either prompt, and the
+  foreign set stayed in the cache (another CLI rewrote the file at 03:34:58 and kept it).
+- `request_configs` is identical for the warm-up, control and test requests (`6f78fc5192610eab`). This
+  proves nothing about memory: none of the 53 changes is known to affect those fields. The headless
+  request's `thinking_display` was `omitted` against `updates`, but
+  `flags.tengu_thinking_display_updates` was `false` in both sets, so it is not a marker.
+
+Open: (a) at its next refetch, does pid 760361 write a new fetch time and its own set back? (b) what a
+running session holds in memory. That needs a flag with a visible effect that differs between two
+clients' sets; none is known yet.
+Clean up: `tmux kill-session -t cgwB; tmux kill-session -t cgwProbe`.
 Limits: opens are not attributable to a process. Other interactive CLIs were running and can
 refetch too: check the pid before crediting `cgwB`. A reboot ends the run.
 
