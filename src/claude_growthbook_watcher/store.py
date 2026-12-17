@@ -29,7 +29,7 @@ from .writers import (
     assign_writers,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 # One tuple of statements per schema version, all above the version found run inside one
 # transaction. Not executescript(): pysqlite commits any open transaction before running a script,
@@ -182,7 +182,10 @@ _V5 = (
     *_view_statements(),
 )
 
-_MIGRATIONS = (_V1, _V2, _V3, _V4, _V5)
+# Issue #31: only the views change (a faster `flag_passes_during`, same values).
+_V6 = _view_statements()
+
+_MIGRATIONS = (_V1, _V2, _V3, _V4, _V5, _V6)
 
 # Ownership upserts (ADR 0003 section 2): the stored row is replaced, whole, only by a copy with a
 # strictly earlier ts, or the same ts and a smaller session id. Order-independent and idempotent.

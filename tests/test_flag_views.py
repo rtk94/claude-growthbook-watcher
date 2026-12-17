@@ -234,6 +234,17 @@ class TestSessionMetrics:
         put(db, [req("m1", "p", t("06:00:00")), req("m2", "p", t("06:30:00"))])
         assert self.session(db, "p")["flag_passes_during"] == 1  # ids 1 and 2 share a ts
 
+    def test_a_settings_change_is_not_a_flag_pass(self, db):
+        # 07:08 is a flag pass, 07:30 a settings change.
+        put(db, [req("m1", "s", t("07:00:00")), req("m2", "s", t("07:40:00"))])
+        assert self.session(db, "s")["flag_passes_during"] == 1
+
+    def test_passes_are_counted_by_a_range_search_not_a_scan_of_the_log(self, db):
+        # Issue #31: grouping every flag event once per session made this quadratic in log length.
+        plan = [r["detail"] for r in view(db, "EXPLAIN QUERY PLAN SELECT * FROM session_metrics")]
+        assert any("events_flags_ts (source=? AND ts>? AND ts<?)" in line for line in plan), plan
+        assert not any("flag_passes" in line for line in plan), plan
+
     def test_a_settled_time_that_falls_in_a_gap_has_no_watermark(self, db):
         # 13:29:30 is observed (run 2 alive until 13:30); 13:30:30 is in the gap before run 3,
         # whose startup pass found changes.
