@@ -5,18 +5,20 @@
 #41). The installed tool and the `cgw` service run 0.4.0. For each
 `server` flag change of a client kind it compares CLI requests before and after, per
 (model, effort, main/subagent) stratum, with a session bootstrap, and judges the whole group
-against placebos. On the live log it reads 39 cli groups: 36 `insufficient`, 3 `suspect`. It cannot
-judge anything yet: no stratum has 3 sessions on each side (most any group has is 2), and each
-version offers at most 2 placebo splits against the 9 that `shifted` needs. That is a data
-shortage, not a bug; the output shows the counts.
+against placebos. It cannot judge anything yet: on 2026-12-16 the live log read 146 cli groups, 104
+`insufficient` and 42 `suspect`. At release no stratum had 3 sessions on each side and no version
+more than 2 of the 9 placebo splits that `shifted` needs. That is a data shortage, not a bug; the
+output shows the counts.
 
-2026-12-16: #31's quadratic `session_metrics` is fixed on branch `perf/session-metrics-31` (schema
-v6, views only). The cause was `flag_passes_during`, not `session_base`. A synthetic year reads in
-about 2 s instead of 339 s; a migrated copy of the live database gave identical rows. The live
-database and the installed service were still v5 / 0.4.0 when this was written.
+#31's quadratic `session_metrics` is fixed (PR #45, schema v6, views only). The cause was
+`flag_passes_during`, not `session_base`. The installed tool and the service run `main` at that
+merge since 2026-12-17 03:27 UTC (it still reports 0.4.0; the version was not bumped).
 
 ## Verified vs built
 - Verified:
+  - #31 live: the database went v5 to v6 at the service restart, no restarts or errors since, one
+    ingest through its unit succeeded, and `flag_passes_during` is equal for all 243 sessions whose
+    span had not grown since the pre-v6 copy. Synthetic year: about 2 s, was 339 s.
   - 1,425 tests pass, ruff and the leak scan clean; four independent reviews, each followed by
     mutation checks that the fixes' tests kill.
   - Live, read-only: `uv run cgw impact` in 0.6 s, the counts above; the three `suspect` groups are
@@ -36,22 +38,17 @@ database and the installed service were still v5 / 0.4.0 when this was written.
 - Built, not verified:
   - Any `unchecked`, `no_evidence` or `shifted` verdict on real data: none has ever been produced.
   - ADR fact 4, mid-session half: whether a *running* session re-reads flags from the cache
-    (Test B, below, is set up; result not in yet).
+    (Test B, below, is running; no result yet).
   - Whether a split inside one state is exchangeable with a change between two states.
 
 ## Next step
-After the #31 PR merges: upgrade the installed tool and restart `cgw` (commands in
-`CLAUDE.local.md`) *before* any v6 build write-opens the live database. Until then do not run
-`uv run cgw ingest` or `uv run cgw watch` from a checkout: the installed 0.4.0 refuses v6.
-
-Left of #31: `cgw sessions --since 24h` takes about 1.25 s at a synthetic year, target < 1 s; the
-view computes every session before the date filter applies.
+Finish Test B (second run, below): it needs a Desktop pass, then one more prompt.
 
 ## Then
 - Re-run `cgw impact -v` once the log has weeks of traffic; look for groups with 3 or more
   sessions per side, then for 9 placebos. Try `--new-sessions-only` beside the default.
-- Fact 4 mid-session (Test B): idle interactive CLI in tmux session `cgwB`, probe log at
-  `/tmp/claude-1000/s/780848915802/scratchpad/probeB.log` (scratchpad; copy results out). See below.
+- Rest of #31: `cgw sessions --since 24h` takes about 1.25 s at a synthetic year, target < 1 s (0.3 s
+  on the live log). The view computes every session before the date filter applies. Low urgency.
 - #26 account fingerprint (replaces the `suspect` heuristic), #27 `clientDataCacheSlots`.
 - Reddit post draft (path in `CLAUDE.local.md`); could mention `cgw impact`.
 
@@ -88,19 +85,22 @@ negative. Probe logs are kept in `~/.cache/cgw-factfour/`. To redo: start a fres
 tmux, wait through one hourly refetch with the probe running, and see whether a Desktop pass in
 between survives it.
 
-## Test B protocol (mid-session re-read)
-Started 2026-12-13 03:07 UTC: interactive `claude` in tmux `cgwB` (cwd scratchpad `testA`), one
-warm-up prompt sent, now idle; its start-up refetch was the 03:07:59 pass. Probe (inotify OPEN,
-MOVED_TO, CLOSE_WRITE on `~/.claude.json`, 3 h, ends about 06:07 UTC) logs to `probeB.log`.
-1. Wait for a Desktop pass (`cgw report -v --since 1h`; `flag_writers.kind='desktop'`), or trigger
-   one by opening Desktop's Code tab.
-2. Without touching the session, see whether the idle CLI opens or rewrites the file on its own and
-   whether a CLI pass undoes Desktop's within minutes (an idle session still refetches hourly, so
-   judge by lag after Desktop's pass, not by the pass alone).
-3. Then send the session one more prompt and compare its request's joined flag set and
-   `request_configs` with the warm-up's (`cgw sessions -v`).
-4. Clean up: `tmux kill-session -t cgwB`; the probe exits by itself.
-Limits: the probe shows reads, not which process or what was done with the values.
+## Test B, second run (mid-session re-read)
+Started 2026-12-17 03:29:47 UTC: interactive `claude` 2.1.351 in tmux `cgwB` (pid 760361), one warm-up
+prompt at 03:30:02, then idle. Its own fetch is stamped 03:29:48.075, flag set `af8c105353`. Files
+are in `~/.cache/cgw-factfour/`: `probe2.py`, log `probeB2.log` (tmux `cgwProbe`, ends by itself
+after 8 h, about 11:30 UTC). The probe logs opens, names each writer by the pid in Claude Code's temp
+file name, and after each rewrite logs the fetch time and a hash of the whole flag set.
+1. Trigger a Desktop pass (open Desktop's Code tab, same account). Expect a `SNAP` line with a new
+   fetch time and hash, and `flag_writers.kind='desktop'` after the next ingest.
+2. Leave `cgwB` idle through its next refetch (the first run expected one about an hour after the
+   last). Does pid 760361 write a new fetch time, and does the hash go back to a CLI set?
+3. With Desktop's set in the cache and before that refetch, send one more prompt. Compare the
+   request's `request_configs` row with the warm-up's. A difference suggests a re-read; no
+   difference proves little unless a flag that differs is known to change the request.
+4. Clean up: `tmux kill-session -t cgwB; tmux kill-session -t cgwProbe`.
+Limits: opens are not attributable to a process. Other interactive CLIs were running and can
+refetch too: check the pid before crediting `cgwB`. A reboot ends the run.
 
 ## Open questions / blockers
 - None blocking.
