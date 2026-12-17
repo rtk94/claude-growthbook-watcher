@@ -124,11 +124,11 @@ systemctl --user status cgw                      # the installed service
   `backup.py` (Organon `sqlite-online-backup`): snapshot, integrity check, gzip, 0600, rename,
   prune (scrubbed copies rotate apart). The db directory must stay writable (WAL `-shm`), so the
   backup unit never locks it.
-- **Per-client flag state** (ADR 0006; schema v5; v6 only recreates views): `writers.py` (pure)
-  names each pass's writer profile (kind from a 12-flag signature, plus version); `server` =
-  changed since that profile's last fetch, `flap` = undone within 10 min. `cgw ingest` rebuilds
-  `flag_writers` and `client_flag_changes` (events never rewritten); views add `client_*` columns.
-  Later: STATUS.md.
+- **Per-client flag state** (ADR 0006; schema v5 to v7): `writers.py` (pure) names each pass's
+  writer profile: kind `cli`, `desktop` (12-flag signature) or `headless` (`claude -p`, own table,
+  read first), plus version. `server` = changed since that profile's last fetch, `flap` = undone
+  within 10 min. `cgw ingest` rebuilds `flag_writers` and `client_flag_changes` (events never
+  rewritten); views add `client_*` columns. Later: STATUS.md.
 
 ## Non-negotiables
 

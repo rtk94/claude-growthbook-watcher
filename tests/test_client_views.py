@@ -40,7 +40,7 @@ from claude_growthbook_watcher.store import _V1, _V2, _V3, _V4, Store
 DAY = datetime(2026, 12, 10, tzinfo=UTC)
 V = "2.1.341"
 V2 = "2.1.345"
-KINDS = {"cli": "cli", "claude-desktop": "desktop"}
+KINDS = {"cli": "cli", "claude-desktop": "desktop", "sdk-cli": "headless"}
 
 
 def t(hms: str) -> str:
@@ -92,7 +92,7 @@ def watermark(passes, ts):
 
 
 # ---- 1. unmapped
-case("unmapped_sdk_cli", entry="sdk-cli", passes=["06:30"], writers=[W("06:30")],
+case("unmapped_other_entrypoint", entry="claude-vscode", passes=["06:30"], writers=[W("06:30")],
      want=("unmapped", None, None))  # fmt: skip
 case("unmapped_empty_entrypoint", entry="", passes=["06:30"], writers=[W("06:30")],
      want=("unmapped", None, None))  # fmt: skip
@@ -100,8 +100,14 @@ case("unmapped_null_entrypoint", entry=None, passes=["06:30"], writers=[W("06:30
      want=("unmapped", None, None))  # fmt: skip
 case("unmapped_null_version", version=None, passes=["06:30"], writers=[W("06:30")],
      want=("unmapped", None, None))  # fmt: skip
-case("unmapped_beats_before_log", req="05:00", entry="sdk-cli",
+case("unmapped_beats_before_log", req="05:00", entry="claude-vscode",
      want=("unmapped", None, None))  # fmt: skip
+# ---- headless runs join their own passes only (issue #47)
+case("headless_sees_its_own_pass", entry="sdk-cli", passes=["06:30", "07:00"],
+     writers=[W("06:30", "headless"), W("07:00", "desktop")],
+     want=("observed", 10, "06:30"))  # fmt: skip
+case("headless_without_a_pass_has_no_state", entry="sdk-cli", passes=["06:30"],
+     writers=[W("06:30", "desktop")], want=("no_state", None, None))  # fmt: skip
 # ---- 2. cache-level coverage passes through
 case("before_log_beats_pending", req="05:00", want=("before_log", None, None))
 case("down_beats_pending", req="09:00", runs=[("06:00", "08:00", 0)],
@@ -438,7 +444,7 @@ class TestSessionMetrics:
         row = one_session(db)
         assert (row["client_kind"], row["client_wm_start"]) == ("desktop", 10)
 
-    @pytest.mark.parametrize("entry", ["sdk-cli", "", None])
+    @pytest.mark.parametrize("entry", ["claude-vscode", "", None])
     def test_an_unmapped_session(self, db, entry):
         session_case(
             db,
@@ -584,7 +590,7 @@ class TestSessionMetrics:
         assert row["client_coverage_start"] == "gap_changed"
         assert row["client_coverage_settled"] == "observed"
 
-    @pytest.mark.parametrize("entry", ["sdk-cli", None])
+    @pytest.mark.parametrize("entry", ["claude-vscode", None])
     def test_changes_during_is_null_when_the_session_is_unmapped(self, db, entry):
         session_case(
             db,

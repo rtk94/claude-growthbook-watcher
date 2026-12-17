@@ -52,13 +52,36 @@ SIGNATURE: tuple[SignatureKey, ...] = (
     SignatureKey("flags.tengu_quiet_dolphin", True, False),
 )
 
-ENTRYPOINT_KINDS: Mapping[str, str] = {"cli": "cli", "claude-desktop": "desktop"}
+#: What only a headless run (``claude -p``, entrypoint ``sdk-cli``) has (issue #47). It also gets 9
+#: of Desktop's 12 votes above, so this table is read first.
+HEADLESS_SIGNATURE: Mapping[str, Any] = {
+    "experiment.tengu_cowork_chrome_automode_default.experimentId": ABSENT,
+    "flags.bot_protected_tengu_velvet_harbor": True,
+    "flags.tengu_cobalt_plinth_whin": False,
+    "flags.tengu_drifting_valley": False,
+    "flags.tengu_encapsulated_sphinx": False,
+    "flags.tengu_joyful_otter": False,
+    "flags.tengu_lantern_spool": False,
+    "flags.tengu_sepia_moth": False,
+    "flags.tengu_sunny_locket.mode": "off",
+    "flags.tengu_virtual_gosling": False,
+    "flags.tengu_wiggly_crystal": False,
+}
+
+ENTRYPOINT_KINDS: Mapping[str, str] = {
+    "cli": "cli",
+    "claude-desktop": "desktop",
+    "sdk-cli": "headless",
+}
 LAUNCH_WINDOW = timedelta(minutes=5)
+#: A headless run has its prompt at once, so its first record falls next to its pass, on either side
+#: (observed: 0.5 s before to 3.1 s after).
+HEADLESS_LAUNCH_WINDOW = timedelta(seconds=10)
 FLAP_WINDOW = timedelta(minutes=10)
 RECENT_PROFILE = timedelta(hours=24)
 NEAREST_MARGIN = 2
 
-_KINDS = ("cli", "desktop")
+_KINDS = ("cli", "desktop")  # the columns of ``SIGNATURE``
 
 
 @dataclass(frozen=True)
@@ -125,6 +148,24 @@ def _matches(state: Mapping[str, Any], key: str, expected: Any) -> bool:
 
 
 def vote_kind(state: Mapping[str, Any], signature: Sequence[SignatureKey] = SIGNATURE) -> KindVote:
+    """The kind whose flag set ``state`` is, or ``None`` when the signatures do not settle it.
+
+    A headless set needs 3/4 of its own table, and must not also read as the CLI's. From 1/3 up to
+    that, a set that reads as Desktop's is ambiguous: a decaying table must not quietly turn
+    headless runs back into Desktop. One that reads as the CLI's stays the CLI's, because a real
+    headless set is far from that. ``votes`` names ``headless`` only when that table had a say.
+    """
+    two_way = _vote_two_way(state, signature)
+    n = len(HEADLESS_SIGNATURE)
+    headless = sum(_matches(state, key, want) for key, want in HEADLESS_SIGNATURE.items())
+    full = headless * 4 >= 3 * n
+    if headless * 3 < n or (two_way.kind == "cli" and not full):
+        return two_way
+    kind = "headless" if full and two_way.kind != "cli" else None
+    return KindVote(kind, {**two_way.votes, "headless": headless})
+
+
+def _vote_two_way(state: Mapping[str, Any], signature: Sequence[SignatureKey]) -> KindVote:
     votes = {
         kind: sum(_matches(state, e.key, getattr(e, kind)) for e in signature) for kind in _KINDS
     }
@@ -192,9 +233,14 @@ def resolve_version(
     """
     starts = _timeline(launches, lambda s: s.first_ts)
     seen_activity = _timeline(activity, lambda a: a.ts)
-    launched = {s.version for s in starts.window(kind, ts, ts + LAUNCH_WINDOW, lo_open=True)}
-    if len(launched) == 1:
-        return launched.pop(), "launch"
+    if kind == "headless":
+        near = starts.window(kind, ts - HEADLESS_LAUNCH_WINDOW, ts + HEADLESS_LAUNCH_WINDOW)
+        if near:
+            return min(near, key=lambda s: abs(s.first_ts - ts)).version, "launch"
+    else:
+        launched = {s.version for s in starts.window(kind, ts, ts + LAUNCH_WINDOW, lo_open=True)}
+        if len(launched) == 1:
+            return launched.pop(), "launch"
     # An unknown version (`cli ?`) could be the writer, so it blocks a single known answer.
     running = {c.version for c in clients or () if c.kind == kind}
     if len(running) == 1 and None not in running:
@@ -290,7 +336,7 @@ def assign_writers(
                                   None, None, None))  # fmt: skip
             continue
         vote = vote_kind(post, signature)
-        votes = " ".join(f"{k}={vote.votes[k]}" for k in _KINDS)
+        votes = " ".join(f"{k}={n}" for k, n in vote.votes.items())
         if vote.kind is None:
             writers.append(Writer(p.ts, p.watermark, "ambiguous_kind", None, None, None, votes,
                                   None, None, None))  # fmt: skip

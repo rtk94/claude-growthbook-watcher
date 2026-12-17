@@ -392,7 +392,8 @@ def _ingest(db_path: Path, *, full: bool) -> int:
         print("writers: rebuild failed (see log)")
     else:
         print(
-            f"writers: {w.passes} passes (cli {w.cli}, desktop {w.desktop}), "
+            f"writers: {w.passes} passes (cli {w.cli}, desktop {w.desktop}, "
+            f"headless {w.headless}), "
             f"{w.ambiguous_kind} ambiguous kind, {w.ambiguous_version} unresolved version, "
             f"{w.flaps} flaps"
         )

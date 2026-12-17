@@ -2,6 +2,8 @@
 
 import sqlite3
 
+import pytest
+
 from claude_growthbook_watcher.store import _V1, _V2, SCHEMA_VERSION, Store
 
 
@@ -69,7 +71,8 @@ def test_upgrading_twice_changes_nothing(tmp_path):
     conn.close()
 
 
-def test_a_v5_database_gets_the_current_views_and_keeps_its_offsets(tmp_path):
+@pytest.mark.parametrize("version", [5, 6])
+def test_a_database_with_older_views_gets_the_current_ones_and_keeps_its_offsets(tmp_path, version):
     def views(path):
         conn = sqlite3.connect(path)
         try:
@@ -83,8 +86,8 @@ def test_a_v5_database_gets_the_current_views_and_keeps_its_offsets(tmp_path):
             pass
     conn = sqlite3.connect(db)
     conn.execute("DROP VIEW session_metrics")
-    conn.execute("CREATE VIEW session_metrics AS SELECT 'v5' AS session_id")  # a stale view
-    conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
+    conn.execute("CREATE VIEW session_metrics AS SELECT 'old' AS session_id")  # a stale view
+    conn.execute(f"UPDATE meta SET value = '{version}' WHERE key = 'schema_version'")
     conn.execute(
         "INSERT INTO transcript_files (path, dev, inode, size, mtime_ns, offset)"
         " VALUES ('/x/a.jsonl', 1, 2, 300, 12345, 300)"
@@ -94,7 +97,7 @@ def test_a_v5_database_gets_the_current_views_and_keeps_its_offsets(tmp_path):
     conn.close()
 
     with Store(db) as store:
-        assert store.schema_version() == SCHEMA_VERSION == 6
+        assert store.schema_version() == SCHEMA_VERSION == 7
     assert views(db) == views(fresh)
     conn = sqlite3.connect(db)
     assert conn.execute("SELECT * FROM transcript_files").fetchall() == files

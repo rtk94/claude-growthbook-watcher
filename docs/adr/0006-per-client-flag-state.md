@@ -152,7 +152,8 @@ cache-level view.
 | `client_state_ts` | `state_ts` of that pass: the ts of the profile's latest pass that changed something, or its `profile_start`. Two requests with the same value saw the same flags |
 | `client_coverage` | the first of these that holds, in this order: |
 
-1. `unmapped`: `client_kind` or `cc_version` is NULL (`sdk-cli`, empty, VS Code, older records).
+1. `unmapped`: `client_kind` or `cc_version` is NULL (`sdk-cli` until the amendment of
+   2026-12-17, empty, VS Code, older records).
 2. The cache-level `coverage` when it is not `observed` or `gap_quiet` (`before_log`,
    `gap_changed`, `down`).
 3. `pending`: `flag_writers` is empty, or a flag pass at or before `r.ts` has a higher watermark
@@ -274,7 +275,7 @@ request after the log start reads `pending`.
 - Clients without a mapping (`sdk-cli`: 7 sessions, empty: 2, VS Code: none seen) are `unmapped`.
   A VS Code set that happened to satisfy the CLI signature would be counted as the CLI's.
   `sdk-cli` stays unmapped on purpose: its flag set has not been observed, so joining it to the
-  CLI's would be a guess.
+  CLI's would be a guess. (Superseded: see the amendment of 2026-12-17.)
 - Two accounts were in use on 2026-12-10. Neither profiles nor requests carry the account, so an
   account switch within one kind and version reads as a `server` change. ADR 0004 deferred an
   account fingerprint, and this leaves it deferred (#26). Phase 3 must treat this as a known
@@ -457,3 +458,34 @@ Tests: the rendered strings for each status.
   must show as `running`. With Desktop quit for an hour, there must be only CLI passes and none
   ambiguous.
 - Update `docs/STATUS.md`, `docs/HANDOFF.md` and one line in `AGENTS.md`, with a trim.
+
+## Amendment (2026-12-17): headless runs are a third kind
+
+Issue #47. `claude -p` (entrypoint `sdk-cli`) had not been observed writing the cache when this was
+accepted. It gets its own flag set, and that set takes 9 of the 12 Desktop votes and 2 of the CLI's, so
+Decision 1 called it Desktop. On the live log that produced 496 of the 807 `server` changes credited
+to Desktop.
+
+- **Kind `headless`.** `sdk-cli` maps to it. Its signature is a table of its own, 11 flags, read
+  before the two-way vote. Nine were found because their headless value occurs in no CLI or Desktop pass
+  (270 passes); the other two separate it from Desktop only. They come from 4 headless passes and held
+  in 3 more, across versions 2.1.346 to 2.1.351. Two more such flags, a message text and a server
+  list, are left out because their content can change.
+- **Thresholds.** 9 of 11 makes a pass headless, unless the set also reads as the CLI's, which is
+  `ambiguous_kind`. With 4 to 8, a set that reads as the CLI's stays the CLI's (a real headless set
+  gets 2 of its 12 votes), and any other is `ambiguous_kind`: a decaying table must fail loudly, not
+  turn headless runs back into Desktop.
+- **A separate table, not a third column.** In the shared table the headless votes would count against
+  the other two kinds and break their margin rule.
+- **Version.** The `launch` rule differs. An interactive session's first record is the user's first
+  prompt, some time after its pass. A headless run has its prompt at once: in the 7 observed passes
+  its first record falls between 0.5 s before and 3.1 s after the pass. So the writer is the headless
+  session that started nearest the pass, within 10 s either side. `running` never applies: a headless
+  process has the same binary path as the interactive CLI. The other rules are unchanged.
+  Known limit: when headless runs of two versions start within seconds of each other, or one starts
+  as another refetches, nearest can name the wrong one, and the next pass then shows false `server`
+  changes. The closest two versions in the log are 22 s apart.
+- **Schema v7** recreates the views, which hold the entrypoint mapping. History is corrected by the
+  next ingest.
+- Not covered: other SDK entrypoints have not been observed and stay `unmapped`. `cgw impact --kind`
+  still offers only `cli` and `desktop`.
