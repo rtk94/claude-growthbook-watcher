@@ -2,7 +2,7 @@
 
 ## Where things stand
 `cgw impact` is released as v0.4.0 (tagged and published 2026-12-11; ADR 0007 accepted; PRs #37 to
-#41). The installed tool and the `cgw` service run 0.4.0. For each
+#41). For each
 `server` flag change of a client kind it compares CLI requests before and after, per
 (model, effort, main/subagent) stratum, with a session bootstrap, and judges the whole group
 against placebos. It cannot judge anything yet: on 2026-12-16 the live log read 146 cli groups, 104
@@ -21,7 +21,7 @@ merge since 2026-12-17 03:27 UTC (it still reports 0.4.0; the version was not bu
     span had not grown since the pre-v6 copy. Synthetic year: about 2 s, was 339 s.
   - 1,425 tests pass, ruff and the leak scan clean; four independent reviews, each followed by
     mutation checks that the fixes' tests kill.
-  - Live, read-only: `uv run cgw impact` in 0.6 s, the counts above; the three `suspect` groups are
+  - Live, read-only: at release, `uv run cgw impact` in 0.6 s, 39 cli groups; the three `suspect` groups are
     the 10:17 and 19:45 UTC groups of 2026-12-10 and 17:52 UTC of 2026-12-11.
   - Performance gate (ADR 0007 Decision 7): on synthetic years from `scripts/synthetic_year.py`,
     `--since 30d` takes 3.2 s (realistic change rate) and 5.8 s (long states, comparisons in full).
